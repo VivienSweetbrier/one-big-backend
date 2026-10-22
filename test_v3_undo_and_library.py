@@ -178,6 +178,15 @@ def test_freemium_universal_undo_saas():
     assert r_sim.status_code == 200 and b"420_HALLUCINATED_STATIC_OVERRIDE" in r_sim.data
     print("  -> [PASSED] Palantir AIP Ontology Undo + Replayable Simulate Clobber verified!")
 
+    # Verify Canadian Ontology Suite (/canadian-ontologies, /ds/5 Winnipeg NML, /ds/6 Waterloo KùzuDB)
+    r_cad = client.get("/canadian-ontologies")
+    assert r_cad.status_code == 200 and b"KuzuCypherUndoAdapter" in r_cad.data and b"OboOwlCurieShieldAdapter" in r_cad.data
+    r_nml = client.get("/ds/5")
+    assert r_nml.status_code == 200 and b"bagged salad greens idk" in r_nml.data
+    r_kuzu = client.get("/ds/6")
+    assert r_kuzu.status_code == 200 and b"9999kN_LLM_GUESS" in r_kuzu.data
+    print("  -> [PASSED] Canadian Ontology Suite (/canadian-ontologies, /ds/5 NML/PhenoTips, /ds/6 KuzuDB/Kinaxis) verified!")
+
 
 def test_bayesian_queue_forecasting_and_autostaff():
     print("\n=== [TEST 5] Bayesian M/G/c Queue Forecasting (VivienSweetbrier/bayesian-queue) ===")

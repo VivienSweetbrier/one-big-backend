@@ -28,6 +28,11 @@ from obbe_semantic_git import (
     FormatSpecificNormalizer,
     SemanticGitEngine,
 )
+from obbe_ontology_adapters import (
+    CANADIAN_ONTOLOGY_DIRECTORY,
+    KuzuCypherUndoAdapter,
+    OboOwlCurieShieldAdapter,
+)
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("OBB_SECRET", "obb-prototype-dev-key")
@@ -417,6 +422,176 @@ def ensure_ontology_workspaces_seeded():
                 formulas_clobbered=2,
             )
 
+        # Workspace 5: Winnipeg NML (GenEpiO / FoodOn / IRIDA) & Toronto PhenoTips (HPO) Bio-Ontology Shield
+        nml_ws_name = "Winnipeg NML (GenEpiO / FoodOn) & PhenoTips (HPO) Bio-Ontology"
+        if nml_ws_name not in existing:
+            w_nml = run(
+                "INSERT INTO workspaces (name, owner_note, tier, formulas_saved, undos_performed) VALUES (?,?,?,?,?)",
+                (
+                    nml_ws_name,
+                    "1015 Arlington St (Winnipeg) & SickKids Toronto — OBO CURIE & SHACL Invariant Shield",
+                    "patron",
+                    31,
+                    8,
+                ),
+            )
+            ds_nml = run(
+                "INSERT INTO datasets (workspace_id, name, format_kind, primary_key_col) VALUES (?,?,?,?)",
+                (w_nml, "OBO_CURIE_and_SHACL_Outbreak_Graph.ont", "ontology", "Sample_Node"),
+            )
+            nml_clean_rows = [
+                {
+                    "Sample_Node": "IRIDA:MB-OUTBREAK-01",
+                    "Ontology_Vocab": "FoodOn (Farm-to-Fork)",
+                    "CURIE_Term": "FOODON:03301704",
+                    "Label": "Romaine Lettuce (Hydroponic Lot)",
+                    "SHACL_Invariant": "VALID_CURIE (FOODON:03301704)",
+                },
+                {
+                    "Sample_Node": "IRIDA:MB-OUTBREAK-02",
+                    "Ontology_Vocab": "GenEpiO (Genomic Epi)",
+                    "CURIE_Term": "GENEPIO:0001153",
+                    "Label": "Clinical Stool Isolate (Winnipeg NML)",
+                    "SHACL_Invariant": "VALID_CURIE (GENEPIO:0001153)",
+                },
+                {
+                    "Sample_Node": "PHENOTIPS:CASE-882",
+                    "Ontology_Vocab": "HPO (Human Phenotype)",
+                    "CURIE_Term": "HP:0001250",
+                    "Label": "Generalized Tonic-Clonic Seizure",
+                    "SHACL_Invariant": "VALID_CURIE (HP:0001250)",
+                },
+            ]
+            nml_clean_formulas = {
+                ("IRIDA:MB-OUTBREAK-01", "SHACL_Invariant"): "=SHACL_CURIE_MATCH(CURIE_Term, '^FOODON:\\d{8}$')",
+                ("IRIDA:MB-OUTBREAK-02", "SHACL_Invariant"): "=SHACL_CURIE_MATCH(CURIE_Term, '^GENEPIO:\\d{7}$')",
+                ("PHENOTIPS:CASE-882", "SHACL_Invariant"): "=SHACL_CURIE_MATCH(CURIE_Term, '^HP:\\d{7}$')",
+            }
+            s_nml_clean = FormatSpecificNormalizer.from_table_rows(
+                "BioOntology", nml_clean_rows, "Sample_Node", nml_clean_formulas
+            )
+            _commit_dataset_state(
+                ds_nml,
+                "NML & PhenoTips Curation Pipeline",
+                "Validated OBO Foundry CURIEs (FOODON, GENEPIO, HPO) with active SHACL regex invariants",
+                s_nml_clean,
+            )
+
+            nml_bad_rows = [
+                {
+                    "Sample_Node": "IRIDA:MB-OUTBREAK-01",
+                    "Ontology_Vocab": "FoodOn (Farm-to-Fork)",
+                    "CURIE_Term": "bagged salad greens idk",
+                    "Label": "Romaine Lettuce (Hydroponic Lot)",
+                    "SHACL_Invariant": "bagged salad greens idk [CURIE CLOBBERED]",
+                },
+                {
+                    "Sample_Node": "IRIDA:MB-OUTBREAK-02",
+                    "Ontology_Vocab": "GenEpiO (Genomic Epi)",
+                    "CURIE_Term": "GENEPIO:0001153",
+                    "Label": "Clinical Stool Isolate (Winnipeg NML)",
+                    "SHACL_Invariant": "VALID_CURIE (GENEPIO:0001153)",
+                },
+                {
+                    "Sample_Node": "PHENOTIPS:CASE-882",
+                    "Ontology_Vocab": "HPO (Human Phenotype)",
+                    "CURIE_Term": "patient was shaky",
+                    "Label": "Generalized Tonic-Clonic Seizure",
+                    "SHACL_Invariant": "patient was shaky [HPO CURIE CLOBBERED]",
+                },
+            ]
+            nml_bad_formulas = {
+                ("IRIDA:MB-OUTBREAK-02", "SHACL_Invariant"): "=SHACL_CURIE_MATCH(CURIE_Term, '^GENEPIO:\\d{7}$')",
+            }
+            s_nml_bad = FormatSpecificNormalizer.from_table_rows(
+                "BioOntology", nml_bad_rows, "Sample_Node", nml_bad_formulas
+            )
+            _commit_dataset_state(
+                ds_nml,
+                "External CSV Upload / LLM Normalizer",
+                "Overwrote FOODON:03301704 with 'bagged salad greens idk' & HP:0001250 with 'patient was shaky'!",
+                s_nml_bad,
+                formulas_clobbered=2,
+            )
+
+        # Workspace 6: Waterloo KùzuDB / Sidian & Ottawa Kinaxis Property Graph
+        kuzu_ws_name = "Waterloo KùzuDB / Sidian & Ottawa Kinaxis Property Graph"
+        if kuzu_ws_name not in existing:
+            w_kuzu = run(
+                "INSERT INTO workspaces (name, owner_note, tier, formulas_saved, undos_performed) VALUES (?,?,?,?,?)",
+                (
+                    kuzu_ws_name,
+                    "Embedded Cypher Property Graph & Maestro Supply-Chain Digital Twin Undo",
+                    "patron",
+                    27,
+                    9,
+                ),
+            )
+            ds_kuzu = run(
+                "INSERT INTO datasets (workspace_id, name, format_kind, primary_key_col) VALUES (?,?,?,?)",
+                (w_kuzu, "Kuzu_Cypher_and_Maestro_Graph.cypher", "ontology", "Edge_ID"),
+            )
+            s_kuzu_clean = KuzuCypherUndoAdapter.from_cypher_triples(
+                "KuzuGraph",
+                [
+                    {
+                        "edge_id": "EDGE:KUZU-BIM-01",
+                        "subject": "Sidian_Beam_A1",
+                        "predicate": "SUPPORTS_LOAD",
+                        "object": "Truss_Node_04",
+                        "property_val": "MaxShear_450kN",
+                        "invariant_display": "450kN (Verified Eurocode/CSA)",
+                        "constraint_rule": "=CSA_S16_Shear_Limit(Beam_A1, SafetyFactor=1.5)",
+                    },
+                    {
+                        "edge_id": "EDGE:KINAXIS-WPG-02",
+                        "subject": "EMILI_Prairie_Elevator",
+                        "predicate": "SHIPS_GRAIN_TO",
+                        "object": "Thunder_Bay_Terminal",
+                        "property_val": "Weibull_Lead_72h",
+                        "invariant_display": "72h (Weibull k=0.78 Buffer)",
+                        "constraint_rule": "=Weibull_M_G_c_LeadTime(k=0.78, scale=48h)",
+                    },
+                ],
+            )
+            _commit_dataset_state(
+                ds_kuzu,
+                "KùzuDB / Maestro Graph Architect",
+                "Committed verified Cypher property graph edges with CSA engineering & Weibull lead-time invariants",
+                s_kuzu_clean,
+            )
+
+            s_kuzu_bad = KuzuCypherUndoAdapter.from_cypher_triples(
+                "KuzuGraph",
+                [
+                    {
+                        "edge_id": "EDGE:KUZU-BIM-01",
+                        "subject": "Sidian_Beam_A1",
+                        "predicate": "SUPPORTS_LOAD",
+                        "object": "Truss_Node_04",
+                        "property_val": "9999kN_LLM_GUESS",
+                        "invariant_display": "9999kN_LLM_GUESS [TOLERANCE CLOBBERED]",
+                        "constraint_rule": None,
+                    },
+                    {
+                        "edge_id": "EDGE:KINAXIS-WPG-02",
+                        "subject": "EMILI_Prairie_Elevator",
+                        "predicate": "SHIPS_GRAIN_TO",
+                        "object": "Thunder_Bay_Terminal",
+                        "property_val": "Average_24h_Naive",
+                        "invariant_display": "Average_24h_Naive [M/M/c FALLACY CLOBBER]",
+                        "constraint_rule": None,
+                    },
+                ],
+            )
+            _commit_dataset_state(
+                ds_kuzu,
+                "GraphRAG_Ingestion_Agent",
+                "Mutated KùzuDB Cypher edges: clobbered CSA shear limit & replaced Weibull grain lead-time with naive average!",
+                s_kuzu_bad,
+                formulas_clobbered=2,
+            )
+
 
 seed_default_workspaces()
 ensure_ontology_workspaces_seeded()
@@ -455,6 +630,7 @@ BASE_HTML = """
 <header class="topbar">
   <div>
     <a href="/">↶ The Universal Undo Button</a>
+    <a href="/canadian-ontologies">🇨🇦 Canadian Ontology Suite</a>
     <a href="/pricing">Freemium &amp; Co-op Tiers</a>
   </div>
   <div style="font-size:.88rem">One Big Backend · GNU AGPLv3 · Zero Hostage Data</div>
@@ -541,6 +717,85 @@ def pricing():
         </ul>
       </div>
     </div>
+    """
+    return render_template_string(BASE_HTML, content=content)
+
+
+@app.route("/canadian-ontologies")
+def canadian_ontologies():
+    # Generate live Inverse-Cypher Rollback preview from Dataset 6 (or fallback in-memory)
+    ds_kuzu = q1("SELECT * FROM datasets WHERE name LIKE 'Kuzu_Cypher%'")
+    cypher_preview_html = ""
+    if ds_kuzu:
+        commits = q("SELECT * FROM undo_commits WHERE dataset_id=? ORDER BY id DESC", (ds_kuzu["id"],))
+        if len(commits) >= 2:
+            bad_state = _deserialize_state(commits[0]["atoms_json"])
+            clean_state = _deserialize_state(commits[1]["atoms_json"])
+            stmts = KuzuCypherUndoAdapter.compile_inverse_cypher_rollback(bad_state, clean_state)
+            cypher_preview_html = "<pre style='background:#1d232a;color:#d8f3dc;padding:.9rem;border-radius:8px;overflow-x:auto;font-size:.84rem'>" + "\n".join(stmts) + "</pre>"
+
+    # Live OBO CURIE validation preview
+    ok1, msg1 = OboOwlCurieShieldAdapter.validate_curie_or_shacl("FOODON:03301704", "=SHACL_CURIE_MATCH(CURIE_Term, '^FOODON:\\d{8}$')")
+    ok2, msg2 = OboOwlCurieShieldAdapter.validate_curie_or_shacl("bagged salad greens idk", None)
+
+    rows_html = []
+    for entry in CANADIAN_ONTOLOGY_DIRECTORY:
+        rows_html.append(
+            f"<tr>"
+            f"<td><strong>{entry['hub']}</strong></td>"
+            f"<td><strong>{entry['company']}</strong><br><small style='color:var(--muted)'>{entry['focus']}</small></td>"
+            f"<td>{entry['blind_spot']}</td>"
+            f"<td><span class='badge pro'>{entry['our_prebuilt_tool']}</span></td>"
+            f"</tr>"
+        )
+
+    content = f"""
+    <h1>🇨🇦 Canadian Ontology Suite: Pre-Built Undo &amp; Invariant Tools</h1>
+    <p style="font-size:1.05rem;color:var(--muted)">
+      <em>"We build their missing tools before they realize they need to build them."</em><br>
+      Canadian ontology, knowledge-graph, and biomedical curation platforms spend 99% of their budget on
+      ingestion and querying—and 0% on <strong>Content-Addressed SHA-256 Undo, 3-Way Semantic Graph Merge,
+      OBO CURIE/SHACL Clobber Interception, and Heavy-Tailed Weibull Digital-Twin Verification</strong>.
+    </p>
+
+    <div style="display:flex;gap:.8rem;flex-wrap:wrap;margin:1rem 0 1.4rem">
+      <a class="btn" href="/ds/5">🧬 Open Winnipeg NML (GenEpiO/FoodOn) &amp; PhenoTips (HPO) Undo Demo →</a>
+      <a class="btn pro" href="/ds/6">🦆 Open Waterloo KùzuDB / Sidian &amp; Ottawa Kinaxis Undo Demo →</a>
+      <a class="btn warn" href="/ds/3">🌿 Open Manitoba Weed Store (LGCA) Ontology Undo →</a>
+      <a class="btn danger" href="/ds/4">🛰️ Open Palantir AIP / Winnipeg Ontology Partner Undo →</a>
+    </div>
+
+    <h2>1. Live Pre-Built Tool A: <code>KuzuCypherUndoAdapter</code> (Inverse-Cypher Rollback Compiler)</h2>
+    <p style="color:var(--muted)">
+      When a GraphRAG or BIM extraction agent mutates edges in <strong>KùzuDB (Waterloo)</strong> or <strong>Sidian</strong>,
+      One Big Backend diffs the SHA-256 <code>SemanticCellAtom</code> Merkle trees and compiles the exact atomic inverse Cypher rollback transaction:
+    </p>
+    {cypher_preview_html}
+
+    <h2>2. Live Pre-Built Tool B: <code>OboOwlCurieShieldAdapter</code> (Winnipeg NML &amp; Toronto PhenoTips)</h2>
+    <div class="cards">
+      <div class="card">
+        <span class="badge free">PASS · VALID OBO CURIE &amp; SHACL AST</span>
+        <p style="margin:.5rem 0"><code>FOODON:03301704</code> (Romaine Lettuce — Winnipeg NML IRIDA Outbreak Trace)</p>
+        <p style="font-size:.86rem;color:var(--muted)">Status: <code>{msg1}</code></p>
+      </div>
+      <div class="card">
+        <span class="badge bad">INTERCEPTED · CURIE CLOBBERED BY CSV / LLM</span>
+        <p style="margin:.5rem 0"><code>"bagged salad greens idk"</code> (Overwrote <code>FOODON:03301704</code>)</p>
+        <p style="font-size:.86rem;color:#842029">Status: <code>{msg2}</code></p>
+      </div>
+    </div>
+
+    <h2>3. The Canadian Ontology &amp; Knowledge Graph Landscape Matrix</h2>
+    <table>
+      <tr>
+        <th>Canadian Hub</th>
+        <th>Company / Consortium &amp; Core Stack</th>
+        <th>Their Architectural Blind Spot</th>
+        <th>Pre-Built OBBE Tool Ready Today</th>
+      </tr>
+      {''.join(rows_html)}
+    </table>
     """
     return render_template_string(BASE_HTML, content=content)
 
