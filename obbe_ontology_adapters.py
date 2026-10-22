@@ -159,7 +159,7 @@ class KuzuCypherUndoAdapter:
         touched_edges = set()
         for coord, clean_atom in target_clean_state.items():
             bad_atom = bad_state.get(coord)
-            if bad_atom is None or bad_atom.sha256() != clean_atom.sha256():
+            if bad_atom is None or bad_atom.sha256 != clean_atom.sha256:
                 touched_edges.add(clean_atom.row_key)
 
         for edge_id in sorted(touched_edges):
