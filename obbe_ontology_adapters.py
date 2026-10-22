@@ -140,7 +140,7 @@ class KuzuCypherUndoAdapter:
             if rule:
                 formulas[(edge_id, "Cypher_Invariant")] = rule
         return FormatSpecificNormalizer.from_table_rows(
-            graph_name, rows, primary_key_col="Edge_ID", formulas=formulas
+            graph_name, rows, "Edge_ID", formulas
         )
 
     @staticmethod
@@ -149,7 +149,6 @@ class KuzuCypherUndoAdapter:
         target_clean_state: Dict[str, SemanticCellAtom],
     ) -> List[str]:
         """Generates deterministic Cypher statements to roll KùzuDB back from bad_state to target_clean_state."""
-        diff = SemanticGitEngine.diff_states(bad_state, target_clean_state)
         cypher_stmts: List[str] = []
 
         # Group target state by row_key (Edge_ID)
@@ -158,9 +157,10 @@ class KuzuCypherUndoAdapter:
             rows_clean.setdefault(atom.row_key, {})[atom.col_key] = atom
 
         touched_edges = set()
-        for coord in list(diff["added"].keys()) + list(diff["modified"].keys()):
-            atom = target_clean_state[coord]
-            touched_edges.add(atom.row_key)
+        for coord, clean_atom in target_clean_state.items():
+            bad_atom = bad_state.get(coord)
+            if bad_atom is None or bad_atom.sha256() != clean_atom.sha256():
+                touched_edges.add(clean_atom.row_key)
 
         for edge_id in sorted(touched_edges):
             r = rows_clean.get(edge_id, {})
