@@ -12,3 +12,6 @@ ENV/
 .pytest_cache/
 .DS_Store
 Thumbs.db
+local_blasts.py
+send_*.ps1
+tonight_blast_console.html

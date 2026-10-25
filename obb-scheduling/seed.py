@@ -135,6 +135,78 @@ with app.app_context():
         (luc, "Bill 56 — high-risk hours (8pm–close)", 2, "0,1,2,3,4,5,6", H(20), H(21)),
     )
 
+    # ---------- shop 3: Little Sister Coffee Maker (River Ave / South Osborne) ----------
+    lscm = d.run(
+        "INSERT INTO shops (name, open_minutes, close_minutes, weekly_budget, address_note)"
+        " VALUES (?,?,?,?,?)",
+        ("Little Sister Coffee Maker", H(7), H(18), 4200.0, "470 River Ave & 535 Osborne St — Saturday Pilgrimage"),
+    )
+    lscm_emp = {}
+    for name, role, wage, maxh in [
+        ("Claire", "Barista Lead", 22.50, 40),
+        ("Milo", "Head Barista", 19.50, 40),
+        ("Nora", "Espresso & Cortado Bar", 18.50, 36),
+        ("Jules", "Pastry & Pour-Over", 18.00, 32),
+    ]:
+        lscm_emp[name] = d.run(
+            "INSERT INTO employees (shop_id, name, role, hourly_wage, max_hours_week)"
+            " VALUES (?,?,?,?,?)",
+            (lscm, name, role, wage, maxh),
+        )
+    C = lambda emp, day, s, e: shift(lscm, lscm_emp, emp, day, s, e)
+    for day in (0, 1, 2, 3, 4):
+        C("Claire", day, (7,), (15,))
+        C("Milo", day, (8,), (16,))
+        C("Nora", day, (10,), (18,))
+    # Saturday Morning Pilgrimage Rush (8am–12pm needs 3 baristas on bar; intentionally 2 from 12pm–5pm)
+    C("Claire", 5, (7,), (15,))
+    C("Milo", 5, (8,), (16,))
+    C("Nora", 5, (8,), (12,))
+    C("Jules", 5, (12,), (18,))
+    # Sunday
+    C("Milo", 6, (8,), (16,))
+    C("Jules", 6, (9,), (17,))
+    d.run(
+        """INSERT INTO staffing_rules
+           (shop_id, name, min_staff, days, start_minutes, end_minutes, active)
+           VALUES (?,?,?,?,?,?,1)""",
+        (lscm, "Saturday Morning Espresso Pilgrimage Rush (8am–12pm)", 3, "5", H(8), H(12)),
+    )
+
+    # ---------- shop 4: UMSU Degrees Diner (U of M University Centre) ----------
+    deg = d.run(
+        "INSERT INTO shops (name, open_minutes, close_minutes, weekly_budget, address_note)"
+        " VALUES (?,?,?,?,?)",
+        ("UMSU Degrees Diner", H(8), H(21), 6500.0, "UMSU University Centre (U of M)"),
+    )
+    deg_emp = {}
+    for name, role, wage, maxh in [
+        ("Alex", "UMSU Hospitality Lead", 26.50, 40),
+        ("Liam", "Student Line Cook", 18.50, 24),
+        ("Maya", "Student Server / Expo", 17.50, 24),
+        ("Tarek", "Prep & Grill", 19.00, 36),
+        ("Chloe", "Bartender / Cash", 17.50, 24),
+    ]:
+        deg_emp[name] = d.run(
+            "INSERT INTO employees (shop_id, name, role, hourly_wage, max_hours_week)"
+            " VALUES (?,?,?,?,?)",
+            (deg, name, role, wage, maxh),
+        )
+    D = lambda emp, day, s, e: shift(deg, deg_emp, emp, day, s, e)
+    for day in (0, 1, 2, 3, 4):
+        D("Alex", day, (8,), (16,))
+        D("Tarek", day, (10,), (18,))
+        D("Liam", day, (11,), (19,))
+        D("Maya", day, (13,), (21,))
+        if day != 4:
+            D("Chloe", day, (15,), (21,))
+    d.run(
+        """INSERT INTO staffing_rules
+           (shop_id, name, min_staff, days, start_minutes, end_minutes, active)
+           VALUES (?,?,?,?,?,?,1)""",
+        (deg, "Bill 56 Campus Evening Close (8pm–9pm)", 2, "0,1,2,3,4", H(20), H(21)),
+    )
+
     # ---------- v2: logins ----------
     pw = generate_password_hash("demo-pass")
     users = {}
@@ -145,6 +217,10 @@ with app.app_context():
         ("lucy", luc, luc_emp, "Lucy", "manager"),
         ("devon", luc, luc_emp, "Devon", "staff"),
         ("aisha", luc, luc_emp, "Aisha", "staff"),
+        ("littlesister", lscm, lscm_emp, "Claire", "manager"),
+        ("claire", lscm, lscm_emp, "Milo", "staff"),
+        ("degrees", deg, deg_emp, "Alex", "manager"),
+        ("liam", deg, deg_emp, "Liam", "staff"),
     ]:
         users[username] = d.run(
             "INSERT INTO users (shop_id, employee_id, username, password_hash, role)"

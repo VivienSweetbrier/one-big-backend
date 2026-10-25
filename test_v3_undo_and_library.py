@@ -292,7 +292,78 @@ def test_walk_in_demo_hub():
     r_hub = hub_client.get("/")
     assert r_hub.status_code == 200 and b"Winnipeg Walk-In Demo Switchboard" in r_hub.data
     assert b"Catholic Grace" in r_hub.data and b"925 Jessie Ave" in r_hub.data
+    assert b"TWIFT" in r_hub.data
     print("  -> [PASSED] Walk-In Demo Switchboard (http://127.0.0.1:5050) verified!")
+
+
+def test_twift_contract_worker_bus_and_fractional_bonds():
+    print("\n=== [TEST 8] Module 9 (TWIFT / SWIFT 2): Anti-Sybil Bus, Fractional T-Bills & 1-Click Undo ===")
+    import obb_hub
+
+    obb_hub.TWIFT_DEMO = obb_hub.build_seeded_twift_demo()
+    obb_hub.app.config["TESTING"] = True
+    client = obb_hub.app.test_client()
+
+    # 1. Verify Zero-PII Safety Floor blocks raw phone numbers on the TWIFT ledger
+    pii_rejected = False
+    try:
+        obb_hub.TWIFT_DEMO.escrow_engine.undo_engine.commit(
+            "ILLEGAL_SIM_LEAK", {"phone_number": "204-555-0199"}
+        )
+    except ValueError:
+        pii_rejected = True
+    assert pii_rejected, "ObbSafetyFloor must reject raw phone_number PII!"
+    print("  -> ObbSafetyFloor blocked raw phone_number PII (Backseat Relay Alias enforced)")
+
+    # 2. Verify /twift renders seeded ride ($28.50 in 7D Escrow + $5.00 / 0.005000 par Surety Bond)
+    r_get = client.get("/twift")
+    assert r_get.status_code == 200 and b"TWIFT-RIDE-WPG-001" in r_get.data
+    assert b"0.005000" in r_get.data
+
+    # 3. Simulate Fake Sybil Booking from unanchored burner bot -> Blocked!
+    r_sybil = client.post("/twift", data={"action": "sybil_fake_booking"})
+    assert r_sybil.status_code == 200 and b"TWIFT SYBIL DEFENSE" in r_sybil.data
+    print("  -> Burner Sybil fake booking blocked at gate (zero auditable first-identity chain)")
+
+    # 4. Simulate Mid-Ride Platform Fare Skim -> Blocked by Dimension 7!
+    r_rug = client.post("/twift", data={"action": "fare_rugpull"})
+    assert r_rug.status_code == 200 and b"DIMENSION 7 DEFINITION RUG-PULL BLOCKED" in r_rug.data
+    print("  -> Mid-ride fare rug-pull blocked by Dimension 7 schema hash lock")
+
+    # 5. Attest dropoff (twift.tsmt.019) + Settle with 20% Fractional T-Bill Sweep (twift.pacs.008)
+    r_att = client.post("/twift", data={"action": "attest_milestone"})
+    assert r_att.status_code == 200 and b"twift.tsmt.019" in r_att.data
+
+    r_settle = client.post("/twift", data={"action": "settle_with_bond_sweep"})
+    assert r_settle.status_code == 200 and b"twift.pacs.008" in r_settle.data
+    assert b"$22.80 instant cash" in r_settle.data and b"0.005700 par units" in r_settle.data
+
+    # Check exact conservation of money & 6-decimal Fractional T-Bill balances
+    books_settled = obb_hub.TWIFT_DEMO.escrow_engine.books
+    assert books_settled["TWIFT://wpg.driver.amandeep.042"] == 162.80  # 140.00 + 22.80
+    assert books_settled["TWIFT://wpg.rider.viv.01"] == 171.50         # 200.00 - 28.50
+    drv_bonds = {b.bucket: b for b in obb_hub.TWIFT_DEMO.bond_positions_for("TWIFT://wpg.driver.amandeep.042")}
+    assert drv_bonds["WORKER_TAX_RESERVE_20PCT"].face_value_cad == 69.70
+    assert drv_bonds["WORKER_TAX_RESERVE_20PCT"].fractional_units_6dec == 0.069700
+    assert obb_hub.TWIFT_DEMO.identities["TWIFT://wpg.driver.amandeep.042"].completed_honest_jobs == 1421
+    print("  -> Cleared twift.pacs.008: $22.80 instant cash + $5.70 (0.005700 par) Fractional T-Bill sweep verified!")
+
+    # 6. Export Worker-Owned Portable camt.053 Statement
+    r_camt = client.get("/twift/camt053")
+    assert r_camt.status_code == 200 and b"twift.camt.053.001.10" in r_camt.data and b"0.0697" in r_camt.data
+    print("  -> Exported signed portable twift.camt.053 income & Fractional Bond certificate")
+
+    # 7. Hit 1-Click Atomic Undo -> Reverts settlement across cash, Fractional T-Bills, and streak!
+    r_undo = client.post("/twift", data={"action": "undo"})
+    assert r_undo.status_code == 200 and b"1-Click Atomic Undo Executed" in r_undo.data
+    assert obb_hub.TWIFT_DEMO.escrow_engine.books["TWIFT://wpg.driver.amandeep.042"] == 140.00
+    drv_bonds_reverted = {
+        b.bucket: b for b in obb_hub.TWIFT_DEMO.bond_positions_for("TWIFT://wpg.driver.amandeep.042")
+    }
+    assert drv_bonds_reverted["WORKER_TAX_RESERVE_20PCT"].face_value_cad == 64.00
+    assert obb_hub.TWIFT_DEMO.identities["TWIFT://wpg.driver.amandeep.042"].completed_honest_jobs == 1420
+    assert obb_hub.TWIFT_DEMO.escrow_engine.undo_engine.ledger.verify_chain() is True
+    print("  -> [PASSED] 1-Click Atomic Undo + Full SHA-256 Chain Verification passed!")
 
 
 if __name__ == "__main__":
@@ -303,6 +374,7 @@ if __name__ == "__main__":
     test_bayesian_queue_forecasting_and_autostaff()
     test_child_safety_floor_and_cybersafety_shield()
     test_walk_in_demo_hub()
-    print("\n🧦⚙️🧦 ALL 8 MODULES + WALK-IN DEMO SWITCHBOARD PASSED! NOTHING CAN UNPLUG IT! 🧦⚙️🧦")
+    test_twift_contract_worker_bus_and_fractional_bonds()
+    print("\n🧦⚙️🧦 ALL 9 MODULES (INCLUDING TWIFT + FRACTIONAL BONDS) PASSED! NOTHING CAN UNPLUG IT! 🧦⚙️🧦")
 
 
