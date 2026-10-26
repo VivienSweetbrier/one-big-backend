@@ -468,6 +468,7 @@ def twift_contract_bus_view():
         "<button class='btn alt' name='action' value='new_verified_ride' type='submit' style='border:none;cursor:pointer'>🚕 Post Another Verified Ride ($28.50)</button>"
         "<button class='btn alt' name='action' value='undo' type='submit' style='border:none;cursor:pointer'>↶ 1-Click Atomic Undo</button>"
         "<a class='btn alt' href='/twift/camt053'>📄 Driver's Portable camt.053 Statement →</a>"
+        "<a class='btn alt' href='/twift/camt053.csv'>📊 Bookkeeper CSV (QBO / Xero / T2125) →</a>"
         "<a class='btn alt' href='/'>← Switchboard</a>"
         "</form>"
         "<h3>Live TWIFT Directory &amp; 6-Decimal Fractional Bond Sub-Ledger (<code>CA-TBILL-3M-CUSIP-135087</code>)</h3>"
@@ -503,11 +504,27 @@ def twift_worker_camt053_view():
         "cryptographically hash-chained, owned by the contractor across every fleet/co-op in the city, and shows exact 6-decimal CUSIP fractional Treasury reserves.</p>"
         f"<pre style='background:#1d232a;color:#d8f3dc;padding:1rem;border-radius:8px;overflow-x:auto;font-size:.84rem'>{pretty_json}</pre>"
         "<div class='btn-row'>"
-        "<a class='btn' href='/twift'>← Back to Live TWIFT Bus (/twift)</a>"
+        "<a class='btn' href='/twift/camt053.csv'>📊 Download Bookkeeper CSV (QBO / Xero / T2125) →</a>"
+        "<a class='btn alt' href='/twift'>← Back to Live TWIFT Bus (/twift)</a>"
         "<a class='btn alt' href='/'>← Back to Switchboard</a>"
         "</div></div>"
     )
     return HUB_HTML.replace("{{ m.badge }}", "").split("{% for m in modules %}")[0] + body + "</main></body></html>"
+
+
+@app.route("/twift/camt053.csv")
+def twift_worker_camt053_csv_download():
+    from flask import Response
+
+    csv_text = TWIFT_DEMO.export_worker_camt053_csv("TWIFT://wpg.driver.amandeep.042")
+    return Response(
+        csv_text,
+        mimetype="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="twift_camt053_bookkeeper.csv"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.route("/escrow", methods=["GET", "POST"])

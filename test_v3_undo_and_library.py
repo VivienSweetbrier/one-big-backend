@@ -348,10 +348,25 @@ def test_twift_contract_worker_bus_and_fractional_bonds():
     assert obb_hub.TWIFT_DEMO.identities["TWIFT://wpg.driver.amandeep.042"].completed_honest_jobs == 1421
     print("  -> Cleared twift.pacs.008: $22.80 instant cash + $5.70 (0.005700 par) Fractional T-Bill sweep verified!")
 
-    # 6. Export Worker-Owned Portable camt.053 Statement
+    # 6. Export Worker-Owned Portable camt.053 Statement + Bookkeeper CSV
     r_camt = client.get("/twift/camt053")
     assert r_camt.status_code == 200 and b"twift.camt.053.001.10" in r_camt.data and b"0.0697" in r_camt.data
-    print("  -> Exported signed portable twift.camt.053 income & Fractional Bond certificate")
+    r_csv = client.get("/twift/camt053.csv")
+    assert r_csv.status_code == 200 and b"Fractional_TBill_Units_6Dec" in r_csv.data and b"0.005700" in r_csv.data
+    print("  -> Exported signed portable twift.camt.053 JSON + Bookkeeper CSV (QBO / Xero / T2125)")
+
+    # 6b. Verify Standalone obb-twift zero-dependency CLI & zero-server docs/twift/index.html CSP
+    standalone_path = os.path.join(ROOT_DIR, "obb-twift", "twift_11d.py")
+    spec = importlib.util.spec_from_file_location("twift_11d", standalone_path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["twift_11d"] = mod
+    spec.loader.exec_module(mod)
+    st_res = mod.run_self_test()
+    assert st_res["status"] == "ALL_11D_TWIFT_INVARIANTS_VERIFIED"
+    with open(os.path.join(ROOT_DIR, "docs", "twift", "index.html"), "r", encoding="utf-8") as fh:
+        html_verifier = fh.read()
+    assert "connect-src 'none'" in html_verifier and "twift.camt.053.001.10" in html_verifier
+    print("  -> Verified standalone obb-twift/twift_11d.py + docs/twift/index.html (connect-src 'none')")
 
     # 7. Hit 1-Click Atomic Undo -> Reverts settlement across cash, Fractional T-Bills, and streak!
     r_undo = client.post("/twift", data={"action": "undo"})

@@ -22,6 +22,7 @@
 | **Module 6: Bayesian $M/G/c$ Queue & Demand Verifier** | [`bayesian_queue.py`](./bayesian_queue.py) | Integrated in `5057` | Integrates [`VivienSweetbrier/bayesian-queue`](https://github.com/VivienSweetbrier/bayesian-queue): models non-memoryless, heavy-tailed Weibull ($k < 1$) service times and Poisson arrivals to compute posterior traffic intensity $\rho = \frac{\lambda}{c \cdot \mu}$, flag saturation risk $P(\rho \ge 1.0)$, and provide **1-Click Bayesian Auto-Staffing** (`⚡ Auto-staff to c*`). |
 | **Module 7: K–8 Child Threat-Recognition & Cybersafety Floor** | [`obb-safety-floor/`](./obb-safety-floor) | `5061` | **100% Parent-Auditable, Zero-Student-PII** social safety & behavioural threat-recognition curriculum floor for Catholic & public school divisions. Enforces Manitoba FIPPA, Federal PIPEDA, and Archdiocesan Safe Environment rules (`script-src 'none'` CSP, zero student accounts, SHA-256 Git curriculum seal, and 1-Click Curriculum Undo). |
 | **Module 8: Winnipeg Walk-In Demo Switchboard** | [`obb_hub.py`](./obb_hub.py) | `5050` | **Single-command launcher** (`python obb_hub.py`) that seeds and boots all 5 web services (`5057`–`5061`) and serves a unified 1-click persona switchboard for in-person demos with parishes, Jesuit colleges, schools, co-ops, and independent shops. |
+| **Module 9: TWIFT — 11D ISO-20022 Subcontractor & Offline Continuity Bus** | [`obb-twift/`](./obb-twift) & [`docs/twift/`](./docs/twift) | `5050/twift` + Offline CLI | **Non-custodial "SWIFT 2" coordination & 11-Dimensional bookkeeping bus** (`pain.001` → `tsmt.019` → `pacs.008` → `camt.053`) for small shops, precision manufacturing subcontractors, cross-border freight carriers, and independent workers. Enforces Auditable First Identity anti-Sybil proofs, 6-decimal Fractional T-Bill surety/tax sweeps, nonlinear velocity circuit-breakers, 1-Click Atomic Undo, and instant QuickBooks/Xero CSV export—with **zero external Python dependencies** so commerce continues cleanly even during cloud SaaS outages. |
 
 ---
 
@@ -40,7 +41,15 @@ Every operational mutation across Scheduling, Grants, and Library — adding or 
 
 Requirements: Python 3.10+ and `flask` (`pip install flask gunicorn`).
 
-### 0. Launch All 5 Services + Walk-In Demo Switchboard in One Command (`Port 5050`)
+### 0. Run Standalone TWIFT 11D Continuity Bus (`0` External Dependencies — Offline-Ready)
+```bash
+python obb-twift/twift_11d.py --self-test
+python obb-twift/twift_11d.py --demo-camt053
+python obb-twift/twift_11d.py --demo-csv
+```
+Or open [`docs/twift/index.html`](./docs/twift/index.html) directly in any phone or desktop browser (`connect-src 'none'` — zero backend server to DDoS, zero data leaves your device).
+
+### 0b. Launch All Web Services + Walk-In Demo Switchboard in One Command (`Port 5050`)
 ```bash
 python obb_hub.py
 # Then open http://127.0.0.1:5050 in your browser!

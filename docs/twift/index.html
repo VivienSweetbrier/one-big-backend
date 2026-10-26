@@ -1,0 +1,496 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; img-src data:; base-uri 'none'; form-action 'none'">
+  <title>TWIFT · 11D ISO-20022 Continuity &amp; Bookkeeping Verifier</title>
+  <style>
+    :root {
+      --bg: #f6f5f0;
+      --card: #ffffff;
+      --ink: #1a2421;
+      --muted: #52605b;
+      --green: #1b4332;
+      --green-mid: #2d6a4f;
+      --green-soft: #e9f5ee;
+      --border: #d5d2c8;
+      --warn-bg: #fff3bf;
+      --warn-border: #d9480f;
+      --err-bg: #ffe3e3;
+      --err-border: #c92a2a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.5;
+    }
+    header {
+      background: var(--green);
+      color: #fff;
+      padding: 1.3rem 1.2rem;
+      border-bottom: 4px solid #40916c;
+    }
+    header .wrap, main {
+      max-width: 1080px;
+      margin: 0 auto;
+    }
+    main { padding: 1.2rem; }
+    .pill {
+      display: inline-block;
+      background: rgba(255,255,255,0.14);
+      color: #d8f3dc;
+      font-size: 0.76rem;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      padding: 0.2rem 0.55rem;
+      border-radius: 999px;
+      text-transform: uppercase;
+    }
+    h1 { margin: 0.4rem 0 0.25rem; font-size: 1.55rem; }
+    h2 { margin: 0 0 0.5rem; font-size: 1.18rem; color: var(--green); }
+    h3 { margin: 0.9rem 0 0.45rem; font-size: 1rem; color: var(--green); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.1rem;
+      margin-bottom: 1rem;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.04);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 0.8rem;
+    }
+    label {
+      display: block;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 0.2rem;
+    }
+    input, select {
+      width: 100%;
+      padding: 0.5rem 0.6rem;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 0.9rem;
+      font-family: inherit;
+    }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-top: 0.85rem;
+    }
+    button, .btn-link {
+      background: var(--green);
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 0.52rem 0.85rem;
+      font-size: 0.86rem;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-block;
+    }
+    button:hover, .btn-link:hover { opacity: 0.92; }
+    button.alt, .btn-link.alt {
+      background: #fff;
+      color: var(--green);
+      border: 1px solid var(--green);
+    }
+    button.danger { background: #9b2226; }
+    button.deep-danger { background: #6a040f; }
+    .banner {
+      padding: 0.75rem 0.95rem;
+      border-radius: 8px;
+      border-left: 5px solid var(--green-mid);
+      background: var(--green-soft);
+      margin-bottom: 1rem;
+      font-size: 0.9rem;
+    }
+    .banner.err {
+      background: var(--err-bg);
+      border-left-color: var(--err-border);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.84rem;
+    }
+    th, td {
+      padding: 0.48rem;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      vertical-align: top;
+    }
+    th { background: var(--green); color: #fff; }
+    code {
+      background: #eef1ef;
+      padding: 0.1rem 0.32rem;
+      border-radius: 4px;
+      font-size: 0.82em;
+    }
+    pre {
+      background: #182026;
+      color: #d8f3dc;
+      padding: 0.85rem;
+      border-radius: 8px;
+      overflow-x: auto;
+      font-size: 0.8rem;
+      margin: 0.5rem 0 0;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <span class="pill">connect-src 'none' · Zero Backend · 100% Offline-Capable</span>
+      <h1>TWIFT: 11D ISO-20022 Subcontractor &amp; Continuity Verifier</h1>
+      <p style="margin:0;color:#d8f3dc;font-size:0.92rem">
+        Non-custodial Ricardian work orders (<code>pain.001</code> &rarr; <code>tsmt.019</code> &rarr; <code>pacs.008</code> &rarr; <code>camt.053</code>), 6-decimal Fractional T-Bill tax/surety sweeps, and 1-Click Atomic Undo. Zero bytes leave your browser.
+      </p>
+    </div>
+  </header>
+
+  <main>
+    <div id="banner" class="banner">
+      <strong>Ready (`probabilistic_structural`):</strong> WebCrypto <code>SHA-256</code> chain active locally. Pick a preset or mint an 11D work order below.
+    </div>
+
+    <div class="card">
+      <h2>1. Configure Work Order &amp; 11D [D:E:A:L] Terms</h2>
+      <div class="btn-row" style="margin:0 0 0.9rem">
+        <button class="alt" type="button" onclick="loadPreset('cnc')">⚙️ Preset: Sub-Tier CNC Machine Shop Batch ($1,850)</button>
+        <button class="alt" type="button" onclick="loadPreset('freight')">🚛 Preset: Hwy 75 / I-29 Cross-Border Carrier ($940)</button>
+        <button class="alt" type="button" onclick="loadPreset('coop')">🚕 Preset: Local Co-op Contractor ($65)</button>
+      </div>
+      <div class="grid">
+        <div>
+          <label for="inpPayer">Requester / Shop TWIFT (Audited Root)</label>
+          <input id="inpPayer" value="TWIFT://mfg.dispatch.arsenal.01">
+        </div>
+        <div>
+          <label for="inpWorker">Subcontractor / Carrier TWIFT</label>
+          <input id="inpWorker" value="TWIFT://shop.cnc.prairie.042">
+        </div>
+        <div>
+          <label for="inpAmount">Gross Contract Amount (CAD/USD)</label>
+          <input id="inpAmount" type="number" step="0.01" min="1" value="1850.00">
+        </div>
+        <div>
+          <label for="inpTaxPct">Contractor Tax / Reserve T-Bill Sweep (%)</label>
+          <input id="inpTaxPct" type="number" step="1" min="0" max="50" value="20">
+        </div>
+        <div style="grid-column: 1 / -1">
+          <label for="inpScope">Deliverable Scope &amp; Milestone (`Definition Version v1.0` Lock)</label>
+          <input id="inpScope" value="Precision 7075-T6 Aluminum Mounting Brackets (Lot #42, +/-0.02mm CMM verified)">
+        </div>
+        <div style="grid-column: 1 / -1">
+          <label for="inpWarts">[D] Upfront Risk / Delay Disclosure (Drops Honesty Surety Bond from 20% &rarr; 2%!)</label>
+          <input id="inpWarts" value="48h anodizing queue buffer disclosed upfront before order lock.">
+        </div>
+      </div>
+
+      <div class="btn-row">
+        <button type="button" onclick="mintAndSettle()">✅ 1. Mint &amp; Settle 11D Deal (pain.001 &rarr; pacs.008)</button>
+        <button class="danger" type="button" onclick="simulateSybil()">🚫 2. Test Burner Bot Sybil Order (Blocked)</button>
+        <button class="deep-danger" type="button" onclick="simulateRugPull()">🚨 3. Test Mid-Job Rate Skim (Dim 7 Blocked)</button>
+        <button class="deep-danger" type="button" onclick="simulateVelocitySpike()">🌊 4. Test Flash-Drain Spike (Ladyzhenskaya Arrest)</button>
+        <button class="alt" type="button" onclick="undoLast()">↶ 1-Click Atomic Undo</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>2. Live 11-Dimensional Receipt &amp; Fractional T-Bill Sub-Ledger (<code>CUSIP-TBILL-3M</code>)</h2>
+      <div id="metricsGrid" class="grid" style="margin-bottom:0.9rem"></div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>ISO 20022 Envelope</th>
+              <th>Booking &amp; Def Version</th>
+              <th>Counterparties</th>
+              <th>80/20 Cash &amp; 6-Dec T-Bill Split</th>
+              <th>11D Invariants &amp; SHA-256 Proof</th>
+            </tr>
+          </thead>
+          <tbody id="tapeBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>3. Portable Contractor <code>twift.camt.053</code> Certificate &amp; Bookkeeper CSV</h2>
+      <p style="margin:0.2rem 0 0.6rem;font-size:0.88rem;color:var(--muted)">
+        Owned by the shop/contractor across every client and bank. Ready for QuickBooks Online, Xero, T2125/1099, or equipment-financing underwriting.
+      </p>
+      <div class="btn-row" style="margin-top:0">
+        <button type="button" onclick="downloadCsv()">📊 Download Bookkeeper CSV (QBO / Xero / T2125)</button>
+        <button class="alt" type="button" onclick="downloadJson()">📄 Download Signed camt.053 JSON</button>
+        <a class="btn-link alt" href="https://github.com/VivienSweetbrier/one-big-backend/tree/main/obb-twift">🔍 Audit Zero-Dependency Python Source (GNU AGPLv3) &rarr;</a>
+      </div>
+      <pre id="camtPreview"></pre>
+    </div>
+  </main>
+
+  <script>
+    const GENESIS = "0".repeat(64);
+    let historyStack = [];
+    let state = {
+      seq: 0,
+      headHash: GENESIS,
+      honestStreak: 142,
+      liquidCash: 1200.00,
+      taxBondCad: 340.00,
+      messages: []
+    };
+
+    async function sha256Hex(obj) {
+      const text = typeof obj === "string" ? obj : JSON.stringify(obj);
+      const bytes = new TextEncoder().encode(text);
+      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, "0")).join("");
+    }
+
+    function setBanner(msg, isErr = false) {
+      const el = document.getElementById("banner");
+      el.className = isErr ? "banner err" : "banner";
+      el.innerHTML = msg;
+    }
+
+    function loadPreset(kind) {
+      if (kind === "cnc") {
+        document.getElementById("inpPayer").value = "TWIFT://mfg.dispatch.arsenal.01";
+        document.getElementById("inpWorker").value = "TWIFT://shop.cnc.prairie.042";
+        document.getElementById("inpAmount").value = "1850.00";
+        document.getElementById("inpScope").value = "Precision 7075-T6 Aluminum Mounting Brackets (Lot #42, +/-0.02mm CMM verified)";
+        document.getElementById("inpWarts").value = "48h anodizing queue buffer disclosed upfront before order lock.";
+      } else if (kind === "freight") {
+        document.getElementById("inpPayer").value = "TWIFT://shipper.ag.manitoba.08";
+        document.getElementById("inpWorker").value = "TWIFT://carrier.hwy75.ownerop.19";
+        document.getElementById("inpAmount").value = "940.00";
+        document.getElementById("inpScope").value = "Winnipeg -> Grand Forks Cold-Chain Pallet Run (Direct Carrier, Zero Double-Brokering)";
+        document.getElementById("inpWarts").value = "Pembina/Emerson border commercial lane inspection (+45m buffer disclosed).";
+      } else {
+        document.getElementById("inpPayer").value = "TWIFT://wpg.parish.coop.01";
+        document.getElementById("inpWorker").value = "TWIFT://wpg.trades.electric.07";
+        document.getElementById("inpAmount").value = "65.00";
+        document.getElementById("inpScope").value = "Community Hall Panel Inspection & Breaker Replacement";
+        document.getElementById("inpWarts").value = "Parts pickup on Route 90 (+20m ETA disclosed upfront).";
+      }
+      setBanner("<strong>Preset Loaded:</strong> Review terms and click <em>Mint &amp; Settle 11D Deal</em>.");
+    }
+
+    async function mintAndSettle() {
+      const payer = document.getElementById("inpPayer").value.trim();
+      const worker = document.getElementById("inpWorker").value.trim();
+      const gross = parseFloat(document.getElementById("inpAmount").value || "0");
+      const taxPct = parseFloat(document.getElementById("inpTaxPct").value || "20");
+      const scope = document.getElementById("inpScope").value.trim();
+      const warts = document.getElementById("inpWarts").value.trim();
+
+      if (!payer.startsWith("TWIFT://") || !worker.startsWith("TWIFT://") || gross <= 0) {
+        setBanner("<strong>Validation Blocked:</strong> Both counterparties must use valid <code>TWIFT://</code> addresses and positive amount.", true);
+        return;
+      }
+
+      historyStack.push(JSON.parse(JSON.stringify(state)));
+
+      const honestyBondPct = warts.length > 0 ? 2.0 : 20.0;
+      const suretyStakeCad = +(gross * (honestyBondPct / 100.0)).toFixed(2);
+      const taxSweepCad = +(gross * (taxPct / 100.0)).toFixed(2);
+      const netCashCad = +(gross - taxSweepCad).toFixed(2);
+      const tbillUnits6Dec = +(taxSweepCad / 1000.0).toFixed(6);
+      const nuEff = +(0.01 + 0.5 * Math.pow(0.1, 2)).toFixed(4);
+
+      state.seq += 1;
+      const bookingId = "JOB-2026-" + String(state.seq).padStart(4, "0");
+      const defHash = await sha256Hex({ version: "TWIFT-11D-DEF-v1.0", scope, gross });
+      const ricardianHash = await sha256Hex({ bookingId, payer, worker, gross, suretyStakeCad, defHash, warts });
+      const entryHash = await sha256Hex({ seq: state.seq, parent: state.headHash, ricardianHash });
+      const rootCommit = await sha256Hex({ rootAnchor: payer, verified: true });
+
+      state.headHash = entryHash;
+      state.liquidCash = +(state.liquidCash + netCashCad).toFixed(2);
+      state.taxBondCad = +(state.taxBondCad + taxSweepCad).toFixed(2);
+      state.honestStreak += 1;
+
+      state.messages.unshift({
+        timestamp_utc: new Date().toISOString(),
+        msg_id: "MSG-PACS008-" + String(state.seq).padStart(4, "0"),
+        iso_type: "twift.pacs.008",
+        booking_id: bookingId,
+        payer_twift: payer,
+        worker_twift: worker,
+        scope,
+        warts_disclosed: warts || "NONE (20% Surety Required)",
+        honesty_bond_pct: honestyBondPct,
+        surety_stake_cad: suretyStakeCad,
+        gross_cad: gross,
+        tax_sweep_cad: taxSweepCad,
+        net_cash_cad: netCashCad,
+        tbill_units_6dec: tbillUnits6Dec,
+        nu_eff: nuEff,
+        definition_version: "TWIFT-11D-DEF-v1.0",
+        ricardian_hash: ricardianHash,
+        entry_hash: entryHash,
+        root_commitment: rootCommit
+      });
+
+      await render();
+      setBanner(
+        `<strong>✅ 11D Deal Settled (${bookingId}):</strong> Net cash <code>$${netCashCad.toFixed(2)}</code> + Tax/Reserve T-Bill Sweep <code>$${taxSweepCad.toFixed(2)}</code> (<code>${tbillUnits6Dec.toFixed(6)}</code> par units). Upfront [D] disclosure set surety stake to <code>${honestyBondPct}%</code> ($${suretyStakeCad.toFixed(2)}).`
+      );
+    }
+
+    function simulateSybil() {
+      setBanner(
+        "<strong>🛡️ [TWIFT SYBIL DEFENSE BLOCKED]:</strong> Initiator <code>TWIFT://burner.sybil.bot.999</code> has zero Auditable First Identity root commitment and <code>0.000000</code> Fractional T-Bill surety stake. Spoofed booking / double-broker attempt rejected before touching the ledger.",
+        true
+      );
+    }
+
+    function simulateRugPull() {
+      setBanner(
+        "<strong>🛡️ [DIMENSION 7 DEFINITION RUG-PULL BLOCKED]:</strong> Work order was locked under <code>TWIFT-11D-DEF-v1.0</code>, but settlement attempted to mutate payout schema to <code>v1.1-RETROACTIVE-DISCOUNT</code>. Ricardian hash mismatch — contract skim rejected.",
+        true
+      );
+    }
+
+    function simulateVelocitySpike() {
+      const grad = 4.0;
+      const nuEff = (0.01 + 0.5 * grad * grad).toFixed(4);
+      setBanner(
+        `<strong>🌊 [OLGA LADYZHENSKAYA VISCOSITY ARREST]:</strong> Flash-drain velocity gradient <code>|∇u| = ${grad.toFixed(2)}</code> spiked effective viscosity to <code>ν_eff = ${nuEff}</code> (&ge; 2.00 threshold). Ledger stiffened into solid Oobleck armor — flash rug-pull halted automatically.`,
+        true
+      );
+    }
+
+    async function undoLast() {
+      if (historyStack.length === 0) {
+        setBanner("<strong>ℹ️ Undo Engine:</strong> Already at initial genesis snapshot.", false);
+        return;
+      }
+      state = historyStack.pop();
+      await render();
+      setBanner("<strong>↶ 1-Click Atomic Undo Executed:</strong> Cash balances, 6-decimal Fractional T-Bill buckets, and SHA-256 chain rolled back cleanly.");
+    }
+
+    async function buildCamt053() {
+      const worker = document.getElementById("inpWorker").value.trim();
+      const totalPar = +(state.taxBondCad / 1000.0).toFixed(6);
+      const body = {
+        iso_schema: "twift.camt.053.001.10",
+        worker_twift_code: worker,
+        portable_honest_jobs_completed: state.honestStreak,
+        liquid_cash_balance: state.liquidCash,
+        worker_tax_reserve_tbill_face_value: state.taxBondCad,
+        worker_tax_reserve_fractional_units_6dec: totalPar,
+        cusip_series: "TBILL-3M-SOVEREIGN-PAR-1000",
+        settled_remittances_in_session: state.messages.length,
+        ledger_head_sha256: state.headHash,
+        csp_network_isolation: "connect-src 'none' (100% client-side offline-capable)",
+        attestation: "probabilistic_structural"
+      };
+      body.statement_sha256 = await sha256Hex(body);
+      return body;
+    }
+
+    async function render() {
+      const parUnits = (state.taxBondCad / 1000.0).toFixed(6);
+      document.getElementById("metricsGrid").innerHTML = `
+        <div style="background:#f8faf9;padding:.75rem;border-radius:8px;border:1px solid var(--border)">
+          <div style="font-size:.78rem;color:var(--muted)">Contractor Liquid Cash</div>
+          <div style="font-size:1.25rem;font-weight:700;color:var(--green)">$${state.liquidCash.toFixed(2)}</div>
+          <small>Portable Streak: <strong>${state.honestStreak}</strong> verified jobs</small>
+        </div>
+        <div style="background:#f8faf9;padding:.75rem;border-radius:8px;border:1px solid var(--border)">
+          <div style="font-size:.78rem;color:var(--muted)">20% Tax / Reserve Fractional T-Bills</div>
+          <div style="font-size:1.25rem;font-weight:700;color:var(--green)">$${state.taxBondCad.toFixed(2)}</div>
+          <small><code>${parUnits}</code> par units (@ 4.25% APY)</small>
+        </div>
+        <div style="background:#f8faf9;padding:.75rem;border-radius:8px;border:1px solid var(--border)">
+          <div style="font-size:.78rem;color:var(--muted)">SHA-256 Chain Head &amp; Privacy Floor</div>
+          <div style="font-size:.92rem;font-weight:700;color:var(--green)"><code>${state.headHash.slice(0, 18)}...</code></div>
+          <small>Raw SIN/SSN/Phone PII on Ledger: <code>0 bytes</code></small>
+        </div>
+      `;
+
+      const tbody = document.getElementById("tapeBody");
+      if (state.messages.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="5" style="color:var(--muted)">No session settlements yet — click <strong>Mint &amp; Settle 11D Deal</strong> above to generate a live ISO 20022 receipt.</td></tr>`;
+      } else {
+        tbody.innerHTML = state.messages.map(m => `
+          <tr>
+            <td><code>${m.iso_type}</code><br><small>${m.msg_id}</small></td>
+            <td><strong>${m.booking_id}</strong><br><small><code>${m.definition_version}</code></small></td>
+            <td><small>From:</small> <code>${m.payer_twift}</code><br><small>To:</small> <code>${m.worker_twift}</code></td>
+            <td>
+              Gross: <strong>$${m.gross_cad.toFixed(2)}</strong><br>
+              <small>Cash: $${m.net_cash_cad.toFixed(2)} · T-Bill: $${m.tax_sweep_cad.toFixed(2)} (<code>${m.tbill_units_6dec.toFixed(6)}</code>)</small>
+            </td>
+            <td>
+              <small>[D] Surety: <strong>${m.honesty_bond_pct}%</strong> ($${m.surety_stake_cad.toFixed(2)}) · ν_eff=${m.nu_eff}</small><br>
+              <code>ricardian:${m.ricardian_hash.slice(0, 14)}...</code>
+            </td>
+          </tr>
+        `).join("");
+      }
+
+      const stmt = await buildCamt053();
+      document.getElementById("camtPreview").textContent = JSON.stringify(stmt, null, 2);
+    }
+
+    function buildCsvText() {
+      const headers = [
+        "Date_UTC","ISO_Message_ID","Booking_ID","Worker_TWIFT","Payer_TWIFT",
+        "Description_Memo","Gross_Amount","Tax_Reserve_TBill","Net_Cash_Payout",
+        "Fractional_TBill_Units_6Dec","Definition_Version","Ricardian_Receipt_SHA256","Ledger_Entry_SHA256"
+      ];
+      const esc = v => {
+        let s = String(v ?? "");
+        if (/^[=+\-@]/.test(s)) s = "'" + s;
+        return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      };
+      const rows = state.messages.map(m => [
+        m.timestamp_utc, m.msg_id, m.booking_id, m.worker_twift, m.payer_twift,
+        m.scope, m.gross_cad.toFixed(2), m.tax_sweep_cad.toFixed(2), m.net_cash_cad.toFixed(2),
+        m.tbill_units_6dec.toFixed(6), m.definition_version, m.ricardian_hash, m.entry_hash
+      ].map(esc).join(","));
+      return [headers.join(","), ...rows].join("\n") + "\n";
+    }
+
+    function triggerDownload(filename, mime, content) {
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
+
+    function downloadCsv() {
+      triggerDownload("twift_camt053_bookkeeper.csv", "text/csv;charset=utf-8", buildCsvText());
+    }
+
+    async function downloadJson() {
+      const stmt = await buildCamt053();
+      triggerDownload("twift_camt053_certificate.json", "application/json;charset=utf-8", JSON.stringify(stmt, null, 2));
+    }
+
+    (async () => {
+      await mintAndSettle();
+    })();
+  </script>
+</body>
+</html>

@@ -13,7 +13,9 @@ Provides three self-contained, general-purpose local software utilities:
 from __future__ import annotations
 
 import copy
+import csv
 import hashlib
+import io
 import json
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -1127,6 +1129,60 @@ class TwiftMessageBus:
         }
         statement_body["statement_sha256"] = canonical_sha256(statement_body)
         return statement_body
+
+    def export_worker_camt053_csv(self, worker_twift: str) -> str:
+        """
+        Exports settled twift.pacs.008 remittances + 6-decimal Fractional T-Bill tax sweeps
+        as a clean UTF-8 CSV ledger ready for QuickBooks Online, Xero, T2125, or T4A reconciliation.
+        """
+        ids = self.identities
+        if worker_twift not in ids:
+            raise KeyError(f"Unknown contract worker '{worker_twift}'.")
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerow(
+            [
+                "Date_UTC",
+                "ISO_Message_ID",
+                "Booking_ID",
+                "Worker_TWIFT",
+                "Payer_TWIFT",
+                "Description_Memo",
+                "Gross_Amount_CAD",
+                "Tax_Reserve_20Pct_TBill_CAD",
+                "Net_Cash_Payout_CAD",
+                "Fractional_TBill_Units_6Dec",
+                "CUSIP_Series",
+                "Definition_Version",
+                "Ricardian_Receipt_SHA256",
+                "Ledger_Entry_SHA256",
+            ]
+        )
+        for m in self.messages:
+            if m.recipient_twift == worker_twift and m.iso_type == "twift.pacs.008":
+                # Neutralize spreadsheet formula-injection prefixes if ever present in memo
+                safe_memo = m.reason
+                if safe_memo and safe_memo[0] in ("=", "+", "-", "@"):
+                    safe_memo = "'" + safe_memo
+                writer.writerow(
+                    [
+                        m.timestamp_utc,
+                        m.msg_id,
+                        m.booking_id,
+                        worker_twift,
+                        m.sender_twift,
+                        safe_memo,
+                        f"{m.amount_cad:.2f}",
+                        f"{m.worker_tax_bond_sweep_cad:.2f}",
+                        f"{m.worker_net_cash_cad:.2f}",
+                        f"{self.cad_to_fractional_units(m.worker_tax_bond_sweep_cad):.6f}",
+                        self.DEFAULT_CUSIP,
+                        m.definition_version,
+                        m.ricardian_receipt_hash,
+                        m.ledger_entry_hash,
+                    ]
+                )
+        return buf.getvalue()
 
     def undo_last_twift_action(self) -> str:
         """

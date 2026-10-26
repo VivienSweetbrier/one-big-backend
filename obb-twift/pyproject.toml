@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "obb-twift"
+version = "1.0.0"
+description = "TWIFT: Zero-dependency 11D ISO-20022 coordination, Ricardian escrow, Fractional T-Bill tax/surety sweep, and offline continuity ledger."
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "AGPL-3.0-or-later"}
+authors = [
+  {name = "Christopher Duguay (Viv) & One Big Backend Contributors"}
+]
+keywords = ["iso20022", "bookkeeping", "ricardian-contracts", "escrow", "co-op", "supply-chain-continuity"]
+dependencies = []
+
+[project.scripts]
+twift-11d = "twift_11d:main"
+
+[tool.setuptools]
+py-modules = ["twift_11d"]
