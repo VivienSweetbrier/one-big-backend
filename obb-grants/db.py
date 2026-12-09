@@ -99,7 +99,25 @@ CREATE TABLE IF NOT EXISTS grant_commits (
   created TEXT NOT NULL DEFAULT '',
   reverted INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_opps_tenant_status_dl ON opportunities(tenant_id, status, deadline);
+CREATE INDEX IF NOT EXISTS idx_boilerplates_tenant ON boilerplates(tenant_id, block_name);
+CREATE INDEX IF NOT EXISTS idx_apps_tenant_opp ON applications(tenant_id, opportunity_id);
+CREATE INDEX IF NOT EXISTS idx_app_sections_app_pos ON app_sections(application_id, position);
+CREATE INDEX IF NOT EXISTS idx_subs_tenant_date ON submissions(tenant_id, submitted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tpls_tenant ON app_templates(tenant_id, name);
+CREATE INDEX IF NOT EXISTS idx_tpl_sections_tpl_pos ON app_template_sections(template_id, position);
+CREATE INDEX IF NOT EXISTS idx_reminders_tenant_read ON reminders(tenant_id, read, opportunity_id, kind);
+CREATE INDEX IF NOT EXISTS idx_grant_commits_tenant_app ON grant_commits(tenant_id, application_id, reverted, id DESC);
+CREATE INDEX IF NOT EXISTS idx_grant_commits_hash ON grant_commits(commit_hash);
 """
+
+
+def _configure_conn(conn):
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
 
 
 def get_db():
@@ -108,7 +126,7 @@ def get_db():
         # gunicorn runs 2 workers sharing one DB file.
         g.db = sqlite3.connect(current_app.config["DB_PATH"], timeout=30)
         g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
+        _configure_conn(g.db)
     return g.db
 
 
@@ -120,7 +138,8 @@ def close_db(_e=None):
 
 def init_db(app):
     with app.app_context():
-        db = sqlite3.connect(app.config["DB_PATH"])
+        db = sqlite3.connect(app.config["DB_PATH"], timeout=30)
+        _configure_conn(db)
         db.executescript(SCHEMA)
         db.commit()
         db.close()

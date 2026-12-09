@@ -55,6 +55,9 @@ class SemanticCellAtom:
 
     @property
     def sha256(self) -> str:
+        cached = self.__dict__.get("_sha256_cache")
+        if cached is not None:
+            return cached
         payload = json.dumps(
             {
                 "c": self.coordinate,
@@ -64,7 +67,9 @@ class SemanticCellAtom:
             },
             sort_keys=True,
         )
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        object.__setattr__(self, "_sha256_cache", digest)
+        return digest
 
 
 @dataclass
@@ -174,24 +179,107 @@ class FormatSpecificNormalizer:
         return state
 
     @staticmethod
-    def from_xlsx_bytes(xlsx_bytes: bytes, sheet_name: str = "Sheet1") -> Dict[str, SemanticCellAtom]:
+    def _extract_xlsx_text(elem: ET.Element) -> str:
+        """Concatenate all descendant <t> text runs inside an <si> or <is> XML element."""
+        parts: List[str] = []
+        for node in elem.iter():
+            if node.tag.endswith("}t") or node.tag == "t":
+                if node.text:
+                    parts.append(node.text)
+        return "".join(parts)
+
+    @staticmethod
+    def _discover_xlsx_sheets(zf: zipfile.ZipFile) -> List[Tuple[str, str]]:
+        """Resolve workbook sheet names to archive paths via xl/workbook.xml + _rels."""
+        names = set(zf.namelist())
+        rels: Dict[str, str] = {}
+        rels_path = "xl/_rels/workbook.xml.rels"
+        if rels_path in names:
+            rel_root = ET.fromstring(zf.read(rels_path))
+            for rel in rel_root.iter():
+                if rel.tag.endswith("}Relationship") or rel.tag == "Relationship":
+                    rid = rel.attrib.get("Id")
+                    target = rel.attrib.get("Target", "")
+                    if rid and target:
+                        target_clean = target.lstrip("/")
+                        if not target_clean.startswith("xl/"):
+                            target_clean = "xl/" + target_clean
+                        rels[rid] = target_clean
+
+        sheets: List[Tuple[str, str]] = []
+        wb_path = "xl/workbook.xml"
+        if wb_path in names:
+            wb_root = ET.fromstring(zf.read(wb_path))
+            for sh in wb_root.iter():
+                if sh.tag.endswith("}sheet") or sh.tag == "sheet":
+                    sname = sh.attrib.get("name") or f"Sheet{len(sheets) + 1}"
+                    rid = None
+                    for k, v in sh.attrib.items():
+                        if k == "r:id" or k.endswith("}id"):
+                            rid = v
+                            break
+                    target = rels.get(rid or "")
+                    if target and target in names:
+                        sheets.append((sname, target))
+                    else:
+                        guess = f"xl/worksheets/sheet{len(sheets) + 1}.xml"
+                        if guess in names:
+                            sheets.append((sname, guess))
+
+        if not sheets:
+            # Fallback: discover all xl/worksheets/sheet*.xml files in deterministic order
+            ws_paths = sorted(
+                p for p in names if p.startswith("xl/worksheets/") and p.endswith(".xml")
+            )
+            for idx, p in enumerate(ws_paths, start=1):
+                sheets.append((f"Sheet{idx}", p))
+        return sheets
+
+    @staticmethod
+    def from_xlsx_bytes(
+        xlsx_bytes: bytes,
+        sheet_name: Optional[str] = "Sheet1",
+        max_uncompressed_bytes: int = 50 * 1024 * 1024,
+    ) -> Dict[str, SemanticCellAtom]:
         """
         Zero-dependency native .xlsx XML parser (extracts both cached values AND
-        underlying Excel formulas <f> so we detect when someone overwrites a formula
-        with a hardcoded number!).
+        underlying Excel formulas <f>, rich-text <si> shared strings, inline strings,
+        and multi-sheet workbooks with zip-bomb decompression size limits).
+
+        Pass `sheet_name=None` to normalize ALL worksheets in the workbook.
         """
         state: Dict[str, SemanticCellAtom] = {}
         with zipfile.ZipFile(io.BytesIO(xlsx_bytes), "r") as zf:
-            # Parse shared strings if present
+            total_uncompressed = sum(info.file_size for info in zf.infolist())
+            if total_uncompressed > max_uncompressed_bytes:
+                raise ValueError(
+                    f"XLSX uncompressed size ({total_uncompressed} bytes) exceeds safety limit "
+                    f"({max_uncompressed_bytes} bytes)."
+                )
+
+            # Parse shared strings by <si> element (joining all <t> runs inside rich-text <si>)
             shared_strings: List[str] = []
             if "xl/sharedStrings.xml" in zf.namelist():
                 ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
                 for si in ss_root.iter():
-                    if si.tag.endswith("}t") or si.tag == "t":
-                        shared_strings.append(si.text or "")
+                    if si.tag.endswith("}si") or si.tag == "si":
+                        shared_strings.append(FormatSpecificNormalizer._extract_xlsx_text(si))
 
-            sheet_path = "xl/worksheets/sheet1.xml"
-            if sheet_path in zf.namelist():
+            discovered = FormatSpecificNormalizer._discover_xlsx_sheets(zf)
+            if sheet_name is None:
+                target_sheets = discovered
+            else:
+                matched = [(sn, sp) for sn, sp in discovered if sn == sheet_name]
+                if matched:
+                    target_sheets = matched
+                elif "xl/worksheets/sheet1.xml" in zf.namelist():
+                    target_sheets = [(sheet_name, "xl/worksheets/sheet1.xml")]
+                elif discovered:
+                    target_sheets = [(sheet_name, discovered[0][1])]
+                else:
+                    target_sheets = []
+
+            for resolved_name, sheet_path in target_sheets:
                 root = ET.fromstring(zf.read(sheet_path))
                 for cell in root.iter():
                     if not (cell.tag.endswith("}c") or cell.tag == "c"):
@@ -205,6 +293,9 @@ class FormatSpecificNormalizer:
                             formula_text = f"={child.text}" if child.text else None
                         elif child.tag.endswith("}v") or child.tag == "v":
                             val_text = child.text
+                        elif child.tag.endswith("}is") or child.tag == "is":
+                            if cell_type == "inlineStr":
+                                val_text = FormatSpecificNormalizer._extract_xlsx_text(child)
                     if cell_type == "s" and val_text is not None:
                         idx = int(val_text)
                         if 0 <= idx < len(shared_strings):
@@ -213,7 +304,7 @@ class FormatSpecificNormalizer:
                     col_part = "".join(ch for ch in cell_ref if ch.isalpha())
                     row_part = "".join(ch for ch in cell_ref if ch.isdigit())
                     atom = SemanticCellAtom(
-                        table_name=sheet_name,
+                        table_name=resolved_name,
                         row_key=f"Row_{row_part}",
                         col_key=f"Col_{col_part}",
                         raw_value=val_text,
@@ -275,15 +366,49 @@ class SemanticGitEngine:
                     merged[coord] = o_atom
                 continue
 
-            # Case 2: Only 'theirs' changed relative to base -> accept 'theirs' cleanly
+            # Case 2: Only 'theirs' changed relative to base -> guard single-branch formula clobber!
             if o_hash == b_hash and t_hash != b_hash:
+                if b_atom is not None and b_atom.formula_ast and t_atom is not None and not t_atom.formula_ast:
+                    conflicts.append(
+                        SemanticConflict(
+                            coordinate=coord,
+                            base_atom=b_atom,
+                            ours_atom=o_atom,
+                            theirs_atom=t_atom,
+                            conflict_kind="FORMULA_CLOBBERED_BY_HARDCODE",
+                            human_summary=(
+                                f"[FORMULA_CLOBBERED_BY_HARDCODE] at {coord}: Base had "
+                                f"val={b_atom.raw_value!r} (formula={b_atom.formula_ast}) | "
+                                f"{theirs_author} overwrote formula with hardcoded val={t_atom.raw_value!r} (formula=None)"
+                            ),
+                        )
+                    )
+                    merged[coord] = b_atom
+                    continue
                 if t_atom is not None:
                     merged[coord] = t_atom
                 auto_merged.append(f"{coord} (accepted {theirs_author})")
                 continue
 
-            # Case 3: Only 'ours' changed relative to base -> accept 'ours' cleanly
+            # Case 3: Only 'ours' changed relative to base -> guard single-branch formula clobber!
             if t_hash == b_hash and o_hash != b_hash:
+                if b_atom is not None and b_atom.formula_ast and o_atom is not None and not o_atom.formula_ast:
+                    conflicts.append(
+                        SemanticConflict(
+                            coordinate=coord,
+                            base_atom=b_atom,
+                            ours_atom=o_atom,
+                            theirs_atom=t_atom,
+                            conflict_kind="FORMULA_CLOBBERED_BY_HARDCODE",
+                            human_summary=(
+                                f"[FORMULA_CLOBBERED_BY_HARDCODE] at {coord}: Base had "
+                                f"val={b_atom.raw_value!r} (formula={b_atom.formula_ast}) | "
+                                f"{ours_author} overwrote formula with hardcoded val={o_atom.raw_value!r} (formula=None)"
+                            ),
+                        )
+                    )
+                    merged[coord] = b_atom
+                    continue
                 if o_atom is not None:
                     merged[coord] = o_atom
                 auto_merged.append(f"{coord} (accepted {ours_author})")
@@ -351,7 +476,12 @@ class OneBigBackEndHub:
     """
 
     def __init__(self, db_path: str = ":memory:"):
-        self.conn = sqlite3.connect(db_path)
+        self.conn = sqlite3.connect(db_path, timeout=30)
+        if db_path != ":memory:":
+            self.conn.execute("PRAGMA journal_mode = WAL")
+            self.conn.execute("PRAGMA synchronous = NORMAL")
+        self.conn.execute("PRAGMA busy_timeout = 30000")
+        self.conn.execute("PRAGMA foreign_keys = ON")
         self._init_schema()
 
     def _init_schema(self):
@@ -388,6 +518,11 @@ class OneBigBackEndHub:
                 atom_manifest_json TEXT NOT NULL,
                 timestamp REAL NOT NULL
             );
+
+            CREATE INDEX IF NOT EXISTS idx_commits_tenant_branch
+                ON commits(tenant_id, branch_name, timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_atoms_table_row
+                ON content_atoms(table_name, row_key);
             """
         )
         self.conn.commit()
@@ -424,26 +559,34 @@ class OneBigBackEndHub:
         merkle_root = SemanticGitEngine.compute_tree_merkle_root(state)
         cur = self.conn.cursor()
 
-        # Store only unique atoms (content-addressable deduplication!)
+        # Store only unique atoms in one batched executemany call (content-addressable deduplication!)
         manifest: Dict[str, str] = {}
+        atom_rows: List[Tuple[Any, ...]] = []
+        seen_hashes = set()
         for coord, atom in state.items():
             h = atom.sha256
             manifest[coord] = h
-            cur.execute(
+            if h not in seen_hashes:
+                seen_hashes.add(h)
+                atom_rows.append(
+                    (
+                        h,
+                        atom.table_name,
+                        atom.row_key,
+                        atom.col_key,
+                        json.dumps(atom.raw_value),
+                        atom.formula_ast,
+                        atom.data_type,
+                    )
+                )
+        if atom_rows:
+            cur.executemany(
                 """
                 INSERT OR IGNORE INTO content_atoms
                 (atom_hash, table_name, row_key, col_key, raw_value_json, formula_ast, data_type)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (
-                    h,
-                    atom.table_name,
-                    atom.row_key,
-                    atom.col_key,
-                    json.dumps(atom.raw_value),
-                    atom.formula_ast,
-                    atom.data_type,
-                ),
+                atom_rows,
             )
 
         commit_payload = f"{tenant_id}|{branch_name}|{parent_commit}|{merkle_root}|{author}|{message}"
@@ -471,7 +614,7 @@ class OneBigBackEndHub:
         return commit_hash
 
     def checkout_state(self, commit_hash: str) -> Dict[str, SemanticCellAtom]:
-        """Node 2 Reversibility: Instant time-travel reconstruction of any business commit."""
+        """Node 2 Reversibility: Batched O(N/chunk) time-travel reconstruction (zero N+1 queries)."""
         cur = self.conn.cursor()
         row = cur.execute(
             "SELECT atom_manifest_json FROM commits WHERE commit_hash = ?",
@@ -480,24 +623,36 @@ class OneBigBackEndHub:
         if not row:
             raise KeyError(f"Commit {commit_hash} not found.")
         manifest: Dict[str, str] = json.loads(row[0])
+        if not manifest:
+            return {}
+
+        unique_hashes = list(set(manifest.values()))
+        atoms_by_hash: Dict[str, SemanticCellAtom] = {}
+        chunk_size = 500
+        for start in range(0, len(unique_hashes), chunk_size):
+            chunk = unique_hashes[start : start + chunk_size]
+            placeholders = ",".join("?" * len(chunk))
+            for arow in cur.execute(
+                f"""
+                SELECT atom_hash, table_name, row_key, col_key, raw_value_json, formula_ast, data_type
+                FROM content_atoms WHERE atom_hash IN ({placeholders})
+                """,
+                chunk,
+            ).fetchall():
+                atoms_by_hash[arow[0]] = SemanticCellAtom(
+                    table_name=arow[1],
+                    row_key=arow[2],
+                    col_key=arow[3],
+                    raw_value=json.loads(arow[4]),
+                    formula_ast=arow[5],
+                    data_type=arow[6],
+                )
+
         state: Dict[str, SemanticCellAtom] = {}
         for coord, atom_hash in manifest.items():
-            arow = cur.execute(
-                """
-                SELECT table_name, row_key, col_key, raw_value_json, formula_ast, data_type
-                FROM content_atoms WHERE atom_hash = ?
-                """,
-                (atom_hash,),
-            ).fetchone()
-            if arow:
-                state[coord] = SemanticCellAtom(
-                    table_name=arow[0],
-                    row_key=arow[1],
-                    col_key=arow[2],
-                    raw_value=json.loads(arow[3]),
-                    formula_ast=arow[4],
-                    data_type=arow[5],
-                )
+            atom = atoms_by_hash.get(atom_hash)
+            if atom is not None:
+                state[coord] = atom
         return state
 
 

@@ -15,18 +15,38 @@ and Winnipeg Public School Divisions:
   - 100% Git-Versioned Parental & Pastoral Transparency with 1-Click Undo.
 """
 import hashlib
+import html as _html
 import json
 import os
 import re
 import sqlite3
+import sys as _sys
 from datetime import datetime
-from flask import Flask, g, render_template_string, request, redirect, url_for, flash, make_response
+from flask import Flask, g, jsonify, render_template_string, request, redirect, url_for, flash, make_response
+
+_ROOT_OBB = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if _ROOT_OBB not in _sys.path:
+    _sys.path.insert(0, _ROOT_OBB)
+
+from obb_security import (
+    resolve_secret_key,
+    configure_session_cookies,
+    configure_sqlite_wal,
+    install_csrf_protection,
+)
+from obb_api import create_api_v1_blueprint
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("OBB_SECRET", "obb-prototype-dev-key")
+app.secret_key = resolve_secret_key("obb-safety-floor")
 app.config["DB_PATH"] = os.environ.get(
     "OBB_SAFETY_DB", os.path.join(os.path.dirname(__file__), "obb_safety.db")
 )
+configure_session_cookies(app)
+install_csrf_protection(app)
+
+
+def _esc(val) -> str:
+    return _html.escape("" if val is None else str(val), quote=True)
 
 # Strict Zero-PII Cybersafety Headers (FIPPA / PIPEDA / COPPA / Safe Environment)
 CYBERSAFETY_HEADERS = {
@@ -45,7 +65,8 @@ CYBERSAFETY_HEADERS = {
 # Deterministic Cybersafety & Age-Appropriateness Guardrail
 DISALLOWED_PATTERNS = [
     (r"<script\b", "HTML <script> tags are strictly prohibited by Cybersafety CSP."),
-    (r"https?://", "External links are prohibited in K-8 student modules to prevent off-site tracking/phishing."),
+    (r"(?:https?://|//[^\s/]+|\b(?:javascript|mailto):)", "External links and active URI schemes are prohibited in K-8 student modules."),
+    (r"\bon[a-z]+\s*=", "Inline HTML event handlers are strictly prohibited by Cybersafety CSP."),
     (r"\b(enter your full name|enter your phone|enter your address|home address|date of birth|social insurance)\b",
      "Zero-PII Violation: Modules must never ask students to input personal identifiable information."),
 ]
@@ -98,6 +119,10 @@ CREATE TABLE IF NOT EXISTS safety_commits (
   created TEXT NOT NULL,
   reverted INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_safety_lessons_board ON safety_lessons(board_id, id);
+CREATE INDEX IF NOT EXISTS idx_safety_commits_board ON safety_commits(board_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_safety_commits_lesson ON safety_commits(lesson_id);
+CREATE INDEX IF NOT EXISTS idx_safety_commits_hash ON safety_commits(commit_hash);
 """
 
 
@@ -105,7 +130,7 @@ def get_db():
     if "db" not in g:
         g.db = sqlite3.connect(app.config["DB_PATH"], timeout=30)
         g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
+        configure_sqlite_wal(g.db)
     return g.db
 
 
@@ -118,7 +143,8 @@ def close_db(_e=None):
 
 def init_db():
     with app.app_context():
-        db = sqlite3.connect(app.config["DB_PATH"])
+        db = sqlite3.connect(app.config["DB_PATH"], timeout=30)
+        configure_sqlite_wal(db)
         db.executescript(SCHEMA)
         db.commit()
         db.close()
@@ -295,16 +321,16 @@ def index():
     for b in boards:
         lessons = q("SELECT * FROM safety_lessons WHERE board_id=? ORDER BY id", (b["id"],))
         l_items = "".join(
-            f"<li><strong>{l['module_code']} ({l['grade_band']})</strong>: {l['title']} — <code>SHA256:{l['sha256_seal'][:8]}</code></li>"
+            f"<li><strong>{_esc(l['module_code'])} ({_esc(l['grade_band'])})</strong>: {_esc(l['title'])} — <code>SHA256:{_esc(l['sha256_seal'][:8])}</code></li>"
             for l in lessons
         )
         cards.append(
             f"<div class='card'>"
-            f"<span class='badge ok'>{b['governance_kind']}</span>"
-            f"<h2 style='margin:.4rem 0'><a href='/board/{b['id']}' style='color:var(--accent)'>{b['name']}</a></h2>"
-            f"<p style='color:var(--muted);margin:.2rem 0 .8rem'>{b['oversight_note']}</p>"
+            f"<span class='badge ok'>{_esc(b['governance_kind'])}</span>"
+            f"<h2 style='margin:.4rem 0'><a href='/board/{int(b['id'])}' style='color:var(--accent)'>{_esc(b['name'])}</a></h2>"
+            f"<p style='color:var(--muted);margin:.2rem 0 .8rem'>{_esc(b['oversight_note'])}</p>"
             f"<ul>{l_items}</ul>"
-            f"<a class='btn' href='/board/{b['id']}'>Inspect Curriculum, Dinner Scripts &amp; Git Audit Log →</a>"
+            f"<a class='btn' href='/board/{int(b['id'])}'>Inspect Curriculum, Dinner Scripts &amp; Git Audit Log →</a>"
             f"</div>"
         )
     content = f"""
@@ -348,20 +374,20 @@ def board_view(board_id):
         lesson_cards.append(
             f"<div class='card'>"
             f"<div style='display:flex;justify-content:space-between;align-items:center'>"
-            f"<span class='badge ok'>{l['module_code']} · {l['grade_band']}</span>"
-            f"<span class='badge gold'>✓ Approved: {l['approved_by']} · Seal <code>{l['sha256_seal'][:8]}</code></span>"
+            f"<span class='badge ok'>{_esc(l['module_code'])} · {_esc(l['grade_band'])}</span>"
+            f"<span class='badge gold'>✓ Approved: {_esc(l['approved_by'])} · Seal <code>{_esc(l['sha256_seal'][:8])}</code></span>"
             f"</div>"
-            f"<h3 style='margin:.5rem 0'>{l['title']}</h3>"
-            f"<p><strong>Core Threat-Recognition Skill:</strong> {l['core_skill']}</p>"
-            f"<p><strong>Classroom Scenario (15 mins, Teacher-Led):</strong> {l['classroom_scenario']}</p>"
+            f"<h3 style='margin:.5rem 0'>{_esc(l['title'])}</h3>"
+            f"<p><strong>Core Threat-Recognition Skill:</strong> {_esc(l['core_skill'])}</p>"
+            f"<p><strong>Classroom Scenario (15 mins, Teacher-Led):</strong> {_esc(l['classroom_scenario'])}</p>"
             f"<div style='background:#fff9db;border-left:4px solid #f59f00;padding:.65rem 1rem;margin:.8rem 0'>"
-            f"<strong>🍽️ Parent Dinner-Table Practice Script (Home Subsidiarity):</strong><br>{l['parent_dinner_script']}"
+            f"<strong>🍽️ Parent Dinner-Table Practice Script (Home Subsidiarity):</strong><br>{_esc(l['parent_dinner_script'])}"
             f"</div>"
             f"<details><summary style='cursor:pointer;font-weight:600;color:var(--accent)'>Propose Transparent Revision (Logged to Public Git Audit Trail)</summary>"
-            f"<form method='post' action='/board/{board_id}/lesson/{l['id']}/edit' style='margin-top:.8rem'>"
+            f"<form method='post' action='/board/{board_id}/lesson/{int(l['id'])}/edit' style='margin-top:.8rem'>"
             f"<label>Reviewer Name / Role <input name='author' placeholder='e.g. Trustee / Principal / Parent' required style='width:260px;padding:.35rem'></label><br><br>"
-            f"<label>Classroom Scenario<br><textarea name='classroom_scenario' rows='3' style='width:100%'>{l['classroom_scenario']}</textarea></label><br><br>"
-            f"<label>Parent Dinner-Table Script<br><textarea name='parent_dinner_script' rows='2' style='width:100%'>{l['parent_dinner_script']}</textarea></label><br><br>"
+            f"<label>Classroom Scenario<br><textarea name='classroom_scenario' rows='3' style='width:100%'>{_esc(l['classroom_scenario'])}</textarea></label><br><br>"
+            f"<label>Parent Dinner-Table Script<br><textarea name='parent_dinner_script' rows='2' style='width:100%'>{_esc(l['parent_dinner_script'])}</textarea></label><br><br>"
             f"<button class='btn' type='submit'>Commit Revision to Public Audit Log</button>"
             f"</form></details>"
             f"</div>"
@@ -373,20 +399,20 @@ def board_view(board_id):
             undo_html = "<span class='badge'>Reverted</span>"
         else:
             undo_html = (
-                f"<form method='post' action='/board/{board_id}/undo/{c['id']}' style='display:inline'>"
+                f"<form method='post' action='/board/{board_id}/undo/{int(c['id'])}' style='display:inline'>"
                 f"<button class='btn' style='padding:.3rem .65rem;font-size:.8rem' type='submit'>↶ Undo to Before This</button>"
                 f"</form>"
             )
         commit_rows.append(
-            f"<tr><td><code>{c['commit_hash'][:7]}</code></td><td>{c['created']}</td>"
-            f"<td><strong>{c['author']}</strong></td><td>{c['lesson_title']}</td>"
-            f"<td>{c['summary']}</td><td>{undo_html}</td></tr>"
+            f"<tr><td><code>{_esc(c['commit_hash'][:7])}</code></td><td>{_esc(c['created'])}</td>"
+            f"<td><strong>{_esc(c['author'])}</strong></td><td>{_esc(c['lesson_title'])}</td>"
+            f"<td>{_esc(c['summary'])}</td><td>{undo_html}</td></tr>"
         )
 
     content = f"""
     <p><a href="/">← All School Boards &amp; Dioceses</a></p>
-    <h1>{board['name']}</h1>
-    <p style="color:var(--muted)">{board['oversight_note']}</p>
+    <h1>{_esc(board['name'])}</h1>
+    <p style="color:var(--muted)">{_esc(board['oversight_note'])}</p>
     <h2>Parent-Transparent K–8 Threat-Recognition Modules</h2>
     {''.join(lesson_cards)}
     <h2>Public Git Curriculum Audit Trail &amp; 1-Click Undo</h2>
@@ -408,11 +434,12 @@ def edit_lesson(board_id, lesson_id):
     new_classroom = (request.form.get("classroom_scenario") or "").strip()
     new_parent = (request.form.get("parent_dinner_script") or "").strip()
 
-    # Run Cybersafety & Zero-PII Guardrail before allowing commit
+    # Run Cybersafety & Zero-PII Guardrail on ALL submitted fields (including author)
+    ok0, err0 = validate_child_safety_content(author)
     ok1, err1 = validate_child_safety_content(new_classroom)
     ok2, err2 = validate_child_safety_content(new_parent)
-    if not ok1 or not ok2:
-        flash(f"Blocked by Cybersafety Guardrail: {err1 or err2}")
+    if not ok0 or not ok1 or not ok2:
+        flash(f"Blocked by Cybersafety Guardrail: {err0 or err1 or err2}")
         return redirect(url_for("board_view", board_id=board_id))
 
     before_snap = {
@@ -472,3 +499,36 @@ def undo_lesson_commit(board_id, commit_id):
     run("UPDATE safety_commits SET reverted=1 WHERE commit_hash=?", (undo_hash,))
     flash(f"↶ Reverted commit {c['commit_hash'][:7]} — restored '{c['lesson_title']}' to parent-approved baseline!")
     return redirect(url_for("board_view", board_id=board_id))
+
+
+# ---------- Bridge 2: JSON /api/v1 blueprint ----------
+def _safety_health_probe():
+    mode = q1("PRAGMA journal_mode")[0]
+    n_boards = q1("SELECT COUNT(*) AS c FROM safety_boards")["c"]
+    return {"sqlite_journal_mode": str(mode).lower(), "boards_count": n_boards, "zero_student_pii": True}
+
+
+api_v1_bp = create_api_v1_blueprint(
+    "obb-safety-floor",
+    version="3.1.0",
+    health_probe=_safety_health_probe,
+    extra_info={"endpoints": ["/api/v1/health", "/api/v1/info", "/api/v1/boards"]},
+)
+
+
+@api_v1_bp.route("/boards", methods=["GET"])
+def api_v1_boards():
+    boards = q("SELECT * FROM safety_boards ORDER BY id")
+    out = []
+    for b in boards:
+        lessons = q(
+            "SELECT id, module_code, grade_band, title, sha256_seal FROM safety_lessons WHERE board_id=? ORDER BY id",
+            (b["id"],),
+        )
+        bd = dict(b)
+        bd["lessons"] = [dict(l) for l in lessons]
+        out.append(bd)
+    return jsonify({"service": "obb-safety-floor", "boards": out}), 200
+
+
+app.register_blueprint(api_v1_bp)

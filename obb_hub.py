@@ -12,19 +12,35 @@ Automatically seeds and starts all 5 One Big Backend web modules in the backgrou
 
 And serves the unified Walk-In Persona Switchboard on http://127.0.0.1:5050.
 """
+import html as _html
 import os
 import subprocess
 import sys
 import time
-from flask import Flask, render_template_string
+from flask import Flask, jsonify, render_template_string
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+from obb_security import (
+    resolve_secret_key,
+    configure_session_cookies,
+    install_csrf_protection,
+)
+from obb_api import create_api_v1_blueprint
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("OBB_SECRET", "obb-prototype-dev-key")
+app.secret_key = resolve_secret_key("obb-hub")
+configure_session_cookies(app)
+install_csrf_protection(app)
+
+
+def _esc(val) -> str:
+    return _html.escape("" if val is None else str(val), quote=True)
 
 
 @app.after_request
@@ -563,31 +579,31 @@ def seven_dimensional_escrow_view():
     books = ESCROW_DEMO.books
     books_html = "".join(
         f"<div style='background:#f4f9f5;padding:.6rem .9rem;border-radius:6px;border:1px solid #d8d4cc'>"
-        f"<strong>{k}</strong><br><span style='font-size:1.15rem;color:#1b4332;font-weight:700'>${v:,.2f} CAD</span></div>"
+        f"<strong>{_esc(k)}</strong><br><span style='font-size:1.15rem;color:#1b4332;font-weight:700'>${v:,.2f} CAD</span></div>"
         for k, v in books.items()
     )
     alert_html = (
-        f"<div class='quote-box' style='background:#fff3bf;border-left-color:#d9480f'><strong>{banner_msg}</strong></div>"
+        f"<div class='quote-box' style='background:#fff3bf;border-left-color:#d9480f'><strong>{_esc(banner_msg)}</strong></div>"
         if banner_msg
         else ""
     )
     body = (
         f"<div class='card'>"
         f"<span class='badge'>🏦 THE SEVEN DIMENSIONS OF MONEY · ACU × CAISSE POPULAIRE BRIDGE</span>"
-        f"<h2 style='margin:.4rem 0'>7-Dimensional Bookkeeping & Ian Grigg (2005) Escrow</h2>"
+        f"<h2 style='margin:.4rem 0'>7-Dimensional Bookkeeping &amp; Ian Grigg (2005) Escrow</h2>"
         f"<p>Federated clearing between <strong>Assiniboine Credit Union (ACU)</strong>, <strong>Manitoba's Caisses Populaires</strong>, and local co-ops—without a single 'banking services have been restored' outage.</p>"
         f"{alert_html}"
         f"<div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:.75rem;margin:1rem 0'>{books_html}</div>"
-        f"<h3>Active 7-Dimensional Escrow Vector (<code>{r.escrow_id}</code>)</h3>"
+        f"<h3>Active 7-Dimensional Escrow Vector (<code>{_esc(r.escrow_id)}</code>)</h3>"
         f"<table style='width:100%;border-collapse:collapse;font-size:.9rem'>"
-        f"<tr style='border-bottom:1px solid #d8d4cc'><td style='padding:.45rem'><strong>1. Magnitude & Momentum (Yuji Ijiri Trebit)</strong></td><td style='padding:.45rem'>${r.amount_cad:,.2f} CAD ({r.debit_institution} → {r.credit_institution}) · <strong>Trebit Impulse (d²x/dt²): ${r.trebit_momentum_impulse:,.2f} CAD</strong></td></tr>"
-        f"<tr style='border-bottom:1px solid #d8d4cc'><td style='padding:.45rem'><strong>2. Escrow State (Ian Grigg 2005 Receipt)</strong></td><td style='padding:.45rem'><code>{r.escrow_status}</code> · Ricardian Hash: <code>{r.ricardian_receipt_hash[:24]}...</code></td></tr>"
-        f"<tr style='border-bottom:1px solid #d8d4cc'><td style='padding:.45rem'><strong>3. Provenance (Node 1 Lineage)</strong></td><td style='padding:.45rem'>{r.provenance_lineage} (Parent: <code>{r.parent_ledger_hash[:16]}...</code>)</td></tr>"
-        f"<tr style='border-bottom:1px solid #d8d4cc'><td style='padding:.45rem'><strong>4. Author (Human Signatures)</strong></td><td style='padding:.45rem'>Initiator: <code>{r.author_id}</code> · Counterparty: <code>{r.counterparty_id}</code></td></tr>"
-        f"<tr style='border-bottom:1px solid #d8d4cc'><td style='padding:.45rem'><strong>5. Reason (Teleological Purpose)</strong></td><td style='padding:.45rem'>{r.reason}</td></tr>"
-        f"<tr style='border-bottom:1px solid #d8d4cc'><td style='padding:.45rem'><strong>6. Consent & Reversibility (Node 0 & 2)</strong></td><td style='padding:.45rem'>Consent Attested: <code>{r.consent_attested}</code> · Undo Snapshot: <code>{r.undo_snapshot_id}</code></td></tr>"
-        f"<tr style='border-bottom:1px solid #d8d4cc'><td style='padding:.45rem'><strong>7. Definition Version (Anti-Rug-Pull Lock)</strong></td><td style='padding:.45rem'><code>{r.definition_version}</code> · Schema Hash: <code>{r.definition_schema_hash[:24]}...</code></td></tr>"
-        f"<tr style='border-bottom:1px solid #d8d4cc;background:#f8f9fa'><td style='padding:.45rem'><strong>8–11. 4D [D:E:A:L] Spacetime + Yang-Mills Mass Gap</strong></td><td style='padding:.45rem'><strong>[D] Warts Disclosed Upfront:</strong> {r.deal_spacetime.d_warts_disclosed_upfront if r.deal_spacetime else 'Yes'} → <strong>Honesty Bond (Mass Gap Δ): ${r.yang_mills_mass_gap_floor_cad:,.2f} CAD (2.0% vs 20% Slash!)</strong> · <strong>[L] Streak:</strong> {r.deal_spacetime.l_honest_settlement_streak if r.deal_spacetime else 42} clean deals</td></tr>"
+        f"<tr style='border-bottom:1px solid #d8d4cc'><td style='padding:.45rem'><strong>1. Magnitude &amp; Momentum (Yuji Ijiri Trebit)</strong></td><td style='padding:.45rem'>${r.amount_cad:,.2f} CAD ({_esc(r.debit_institution)} → {_esc(r.credit_institution)}) · <strong>Trebit Impulse (d²x/dt²): ${r.trebit_momentum_impulse:,.2f} CAD</strong></td></tr>"
+        f"<tr style='border-bottom:1px solid #d8d4cc'><td style='padding:.45rem'><strong>2. Escrow State (Ian Grigg 2005 Receipt)</strong></td><td style='padding:.45rem'><code>{_esc(r.escrow_status)}</code> · Ricardian Hash: <code>{_esc(r.ricardian_receipt_hash[:24])}...</code></td></tr>"
+        f"<tr style='border-bottom:1px solid #d8d4cc'><td style='padding:.45rem'><strong>3. Provenance (Node 1 Lineage)</strong></td><td style='padding:.45rem'>{_esc(r.provenance_lineage)} (Parent: <code>{_esc(r.parent_ledger_hash[:16])}...</code>)</td></tr>"
+        f"<tr style='border-bottom:1px solid #d8d4cc'><td style='padding:.45rem'><strong>4. Author (Human Signatures)</strong></td><td style='padding:.45rem'>Initiator: <code>{_esc(r.author_id)}</code> · Counterparty: <code>{_esc(r.counterparty_id)}</code></td></tr>"
+        f"<tr style='border-bottom:1px solid #d8d4cc'><td style='padding:.45rem'><strong>5. Reason (Teleological Purpose)</strong></td><td style='padding:.45rem'>{_esc(r.reason)}</td></tr>"
+        f"<tr style='border-bottom:1px solid #d8d4cc'><td style='padding:.45rem'><strong>6. Consent &amp; Reversibility (Node 0 &amp; 2)</strong></td><td style='padding:.45rem'>Consent Attested: <code>{_esc(r.consent_attested)}</code> · Undo Snapshot: <code>{_esc(r.undo_snapshot_id)}</code></td></tr>"
+        f"<tr style='border-bottom:1px solid #d8d4cc'><td style='padding:.45rem'><strong>7. Definition Version (Anti-Rug-Pull Lock)</strong></td><td style='padding:.45rem'><code>{_esc(r.definition_version)}</code> · Schema Hash: <code>{_esc(r.definition_schema_hash[:24])}...</code></td></tr>"
+        f"<tr style='border-bottom:1px solid #d8d4cc;background:#f8f9fa'><td style='padding:.45rem'><strong>8–11. 4D [D:E:A:L] Spacetime + Yang-Mills Mass Gap</strong></td><td style='padding:.45rem'><strong>[D] Warts Disclosed Upfront:</strong> {_esc(r.deal_spacetime.d_warts_disclosed_upfront if r.deal_spacetime else 'Yes')} → <strong>Honesty Bond (Mass Gap Δ): ${r.yang_mills_mass_gap_floor_cad:,.2f} CAD (2.0% vs 20% Slash!)</strong> · <strong>[L] Streak:</strong> {int(r.deal_spacetime.l_honest_settlement_streak if r.deal_spacetime else 42)} clean deals</td></tr>"
         f"<tr style='background:#eef8f3'><td style='padding:.45rem'><strong>🌊 Olga Ladyzhenskaya Nonlinear Viscosity (ν_eff)</strong></td><td style='padding:.45rem'><code>ν_eff = ν_0 + ν_1|∇u|² = {r.ladyzhenskaya_effective_viscosity:.4f}</code> (Smooth co-op flow at gentle velocity; stiffens into solid Oobleck armor on flash rug-pulls!)</td></tr>"
         f"</table>"
         f"<form method='post' class='btn-row' style='margin-top:1.1rem'>"
@@ -684,7 +700,13 @@ def email_blast_console():
     import urllib.parse
 
     host_only = (request.host or "").split(":")[0].lower()
-    if host_only not in ("127.0.0.1", "localhost") or "CF-Connecting-IP" in request.headers:
+    remote_addr = (request.remote_addr or "").strip()
+    forwarded = any(h in request.headers for h in ("CF-Connecting-IP", "X-Forwarded-For", "X-Real-IP"))
+    if (
+        host_only not in ("127.0.0.1", "localhost")
+        or remote_addr not in ("127.0.0.1", "::1", "")
+        or forwarded
+    ):
         abort(403)
     cards = []
     for item in EMAIL_BLASTS:
@@ -695,33 +717,70 @@ def email_blast_console():
             f"&body={urllib.parse.quote(item['body'])}"
         )
         mailto_url = (
-            f"mailto:{item['to']}"
+            f"mailto:{urllib.parse.quote(item['to'])}"
             f"?subject={urllib.parse.quote(item['subject'])}"
             f"&body={urllib.parse.quote(item['body'])}"
         )
         cards.append(
             f"<div class='card'>"
-            f"<span class='badge'>{item['wave']}</span>"
-            f"<h2 style='margin:.4rem 0'>{item['name']}</h2>"
-            f"<p style='margin:.2rem 0;font-size:.88rem;color:var(--muted)'><strong>To:</strong> <code>{item['to']}</code> · <strong>Phone (for 45-sec call):</strong> <code>{item['phone']}</code></p>"
-            f"<p style='margin:.4rem 0'><strong>Subject:</strong> {item['subject']}</p>"
-            f"<textarea rows='7' style='width:100%;font-family:monospace;font-size:.84rem;padding:.5rem;border:1px solid #d8d4cc;border-radius:6px' readonly>{item['body']}</textarea>"
+            f"<span class='badge'>{_esc(item['wave'])}</span>"
+            f"<h2 style='margin:.4rem 0'>{_esc(item['name'])}</h2>"
+            f"<p style='margin:.2rem 0;font-size:.88rem;color:var(--muted)'><strong>To:</strong> <code>{_esc(item['to'])}</code> · <strong>Phone (for 45-sec call):</strong> <code>{_esc(item['phone'])}</code></p>"
+            f"<p style='margin:.4rem 0'><strong>Subject:</strong> {_esc(item['subject'])}</p>"
+            f"<textarea rows='7' style='width:100%;font-family:monospace;font-size:.84rem;padding:.5rem;border:1px solid #d8d4cc;border-radius:6px' readonly>{_esc(item['body'])}</textarea>"
             f"<div class='btn-row'>"
-            f"<a class='btn' href='{gmail_url}' target='_blank'>✉️ 1-Click Open in Gmail Compose →</a>"
-            f"<a class='btn alt' href='{mailto_url}'>📬 Open in Default Mail App →</a>"
+            f"<a class='btn' href='{_esc(gmail_url)}' target='_blank'>✉️ 1-Click Open in Gmail Compose →</a>"
+            f"<a class='btn alt' href='{_esc(mailto_url)}'>📬 Open in Default Mail App →</a>"
             f"</div></div>"
         )
     page = HUB_HTML.replace("{{ m.badge }}", "").split("{% for m in modules %}")[0] + "".join(cards) + "</main></body></html>"
     return page
 
 
+# ---------- Bridge 2: JSON /api/v1 blueprint ----------
+def _hub_health_probe():
+    return {
+        "twift_messages_count": len(TWIFT_DEMO.messages),
+        "twift_chain_valid": TWIFT_DEMO.escrow_engine.undo_engine.ledger.verify_chain(),
+        "escrow_count": len(ESCROW_DEMO._receipts),
+    }
+
+
+api_v1_bp = create_api_v1_blueprint(
+    "obb-hub",
+    version="3.1.0",
+    health_probe=_hub_health_probe,
+    extra_info={"endpoints": ["/api/v1/health", "/api/v1/info", "/api/v1/modules", "/api/v1/twift/camt053"]},
+)
+
+
+@api_v1_bp.route("/modules", methods=["GET"])
+def api_v1_modules():
+    from flask import request
+    return jsonify({"service": "obb-hub", "modules": get_modules_for_host(request.host)}), 200
+
+
+@api_v1_bp.route("/twift/camt053", methods=["GET"])
+def api_v1_twift_camt053():
+    from flask import request
+    worker = request.args.get("worker", "TWIFT://wpg.driver.amandeep.042")
+    if worker not in TWIFT_DEMO.identities:
+        return jsonify({"error": "unknown_worker"}), 404
+    return jsonify(TWIFT_DEMO.export_worker_camt053(worker)), 200
+
+
+app.register_blueprint(api_v1_bp)
+
+
 def start_all_subservices():
-    """Seeds and spawns all 5 One Big Backend modules as child processes."""
+    """Seeds (only when DB missing or OBB_FORCE_RESEED=1) and spawns all 5 OBB web modules."""
     procs = []
-    # Seed Module 1 & Module 2 if needed
+    force_reseed = os.environ.get("OBB_FORCE_RESEED", "0") == "1"
     for folder in ("obb-scheduling", "obb-grants"):
-        seed_script = os.path.join(ROOT_DIR, folder, "seed.py")
-        subprocess.run([sys.executable, seed_script], cwd=os.path.join(ROOT_DIR, folder), check=False)
+        db_file = os.path.join(ROOT_DIR, folder, "obb.db")
+        if force_reseed or not os.path.exists(db_file):
+            seed_script = os.path.join(ROOT_DIR, folder, "seed.py")
+            subprocess.run([sys.executable, seed_script], cwd=os.path.join(ROOT_DIR, folder), check=False)
 
     service_specs = [
         ("obb-scheduling", 5057),

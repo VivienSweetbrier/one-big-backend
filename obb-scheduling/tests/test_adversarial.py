@@ -42,6 +42,10 @@ def ctx():
     return A.app.app_context()
 
 
+with ctx():
+    baseline_users = d.q1("SELECT COUNT(*) c FROM users")["c"]
+    baseline_shops = d.q1("SELECT COUNT(*) c FROM shops")["c"]
+
 # ---------- A1: cross-tenant read — staff of shop 1 GETs shop 2 ----------
 login("josh")  # Big Buds staff
 r = client.get("/shop/2", follow_redirects=False)
@@ -102,7 +106,7 @@ r = client.post("/login",
                 follow_redirects=False)
 with ctx():
     n = d.q1("SELECT COUNT(*) c FROM users")["c"]
-attack("A5c users table intact after injection", n == 6, "count=%s" % n)
+attack("A5c users table intact after injection", n == baseline_users and n == 10, "count=%s" % n)
 
 # ---------- A6: SQL injection in stored fields ----------
 login("marleen")  # Big Buds manager
@@ -114,7 +118,7 @@ with ctx():
     shops = d.q("SELECT * FROM shops")
     names = [s["name"] for s in shops]
 attack("A6 shops table intact after stored injection",
-       len(shops) == 2 and evil in names,
+       len(shops) == baseline_shops and len(shops) == 4 and evil in names,
        "shops=%s" % names)
 # restore the demo name
 client.post("/shop/1/settings",
@@ -150,6 +154,25 @@ r = client.post("/login", data={"username": "josh", "password": "demo-pass"},
 set_cookie = r.headers.get("Set-Cookie", "")
 attack("A9 session cookie HttpOnly", "HttpOnly" in set_cookie, set_cookie)
 attack("A9b session cookie SameSite", "SameSite" in set_cookie, set_cookie)
+logout()
+
+# ---------- A10: cross-tenant employee IDOR in swaps, availability, timeoff ----------
+login("marleen")
+with ctx():
+    shop2_emp = d.q1("SELECT id FROM employees WHERE shop_id=2 LIMIT 1")["id"]
+    shop1_shift = d.q1("SELECT id FROM shifts WHERE shop_id=1 LIMIT 1")["id"]
+r = client.post("/shop/1/swaps",
+                data={"shift_id": str(shop1_shift), "to_employee_id": str(shop2_emp), "note": "idor"},
+                follow_redirects=False)
+attack("A10a cross-tenant swap to_employee_id -> 403", r.status_code == 403, "got %s" % r.status_code)
+r = client.post("/shop/1/availability",
+                data={"employee_id": str(shop2_emp), "day": "0", "start": "09:00", "end": "17:00"},
+                follow_redirects=False)
+attack("A10b cross-tenant availability employee_id -> 403", r.status_code == 403, "got %s" % r.status_code)
+r = client.post("/shop/1/timeoff",
+                data={"employee_id": str(shop2_emp), "week": "0", "day": "0", "start": "09:00", "end": "17:00"},
+                follow_redirects=False)
+attack("A10c cross-tenant timeoff employee_id -> 403", r.status_code == 403, "got %s" % r.status_code)
 logout()
 
 print("ADVERSARIAL (scheduling): %d attacks, all defended." % len(results))

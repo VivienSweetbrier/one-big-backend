@@ -1,4 +1,5 @@
 """SQLite schema + tiny data-access helpers for the OBB scheduling prototype."""
+from contextlib import contextmanager
 import sqlite3
 from flask import g, current_app
 
@@ -24,6 +25,7 @@ CREATE TABLE IF NOT EXISTS shifts (
   shop_id INTEGER NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
   employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
   day INTEGER NOT NULL,              -- 0=Mon .. 6=Sun
+  week INTEGER NOT NULL DEFAULT 0,
   start_minutes INTEGER NOT NULL,
   end_minutes INTEGER NOT NULL
 );
@@ -98,7 +100,28 @@ CREATE TABLE IF NOT EXISTS schedule_commits (
   created TEXT NOT NULL,
   reverted INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_employees_shop ON employees(shop_id, name);
+CREATE INDEX IF NOT EXISTS idx_shifts_shop_week_day ON shifts(shop_id, week, day, start_minutes);
+CREATE INDEX IF NOT EXISTS idx_shifts_emp_week_day ON shifts(employee_id, week, day);
+CREATE INDEX IF NOT EXISTS idx_rules_shop_active ON staffing_rules(shop_id, active);
+CREATE INDEX IF NOT EXISTS idx_swaps_shop_status ON swap_requests(shop_id, status);
+CREATE INDEX IF NOT EXISTS idx_swaps_shift ON swap_requests(shift_id);
+CREATE INDEX IF NOT EXISTS idx_users_shop_emp ON users(shop_id, employee_id);
+CREATE INDEX IF NOT EXISTS idx_avail_shop_emp ON availability(shop_id, employee_id, day);
+CREATE INDEX IF NOT EXISTS idx_timeoff_shop_week_status ON time_off(shop_id, week, status);
+CREATE INDEX IF NOT EXISTS idx_timeoff_emp_week_day ON time_off(employee_id, week, day, status);
+CREATE INDEX IF NOT EXISTS idx_notif_user_read ON notifications(user_id, read, id DESC);
+CREATE INDEX IF NOT EXISTS idx_commits_shop_week_rev ON schedule_commits(shop_id, week, reverted, id DESC);
+CREATE INDEX IF NOT EXISTS idx_commits_hash ON schedule_commits(commit_hash);
 """
+
+
+def _configure_conn(conn):
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
 
 
 def _migrate(app):
@@ -110,6 +133,7 @@ def _migrate(app):
     """
     db = sqlite3.connect(app.config["DB_PATH"], timeout=30)
     try:
+        _configure_conn(db)
         has = db.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='shifts'"
         ).fetchone()
@@ -134,7 +158,7 @@ def get_db():
         # gunicorn runs 2 workers sharing one DB file.
         g.db = sqlite3.connect(current_app.config["DB_PATH"], timeout=30)
         g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
+        _configure_conn(g.db)
     return g.db
 
 
@@ -146,11 +170,41 @@ def close_db(_e=None):
 
 def init_db(app):
     with app.app_context():
-        db = sqlite3.connect(app.config["DB_PATH"])
+        db = sqlite3.connect(app.config["DB_PATH"], timeout=30)
+        _configure_conn(db)
+        # Ensure base tables exist before creating indexes that reference `shifts.week`.
+        has = db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='shifts'"
+        ).fetchone()
+        if has:
+            cols = {r[1] for r in db.execute("PRAGMA table_info(shifts)").fetchall()}
+            if "week" not in cols:
+                try:
+                    db.execute("ALTER TABLE shifts ADD COLUMN week INTEGER NOT NULL DEFAULT 0")
+                    db.commit()
+                except sqlite3.OperationalError as e:
+                    if "duplicate column" not in str(e):
+                        raise
+                    db.rollback()
         db.executescript(SCHEMA)
         db.commit()
         db.close()
     _migrate(app)
+
+
+@contextmanager
+def transaction():
+    """Execute a multi-statement block inside one atomic BEGIN IMMEDIATE transaction."""
+    db = get_db()
+    if db.in_transaction:
+        db.commit()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        yield db
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
 
 def q(sql, args=()):

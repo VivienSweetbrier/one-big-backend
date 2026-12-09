@@ -14,12 +14,16 @@ from __future__ import annotations
 
 import copy
 import csv
+import ctypes
 import hashlib
 import io
 import json
+import math
+import os
+import re
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, FrozenSet, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 
 def canonical_sha256(data: Any) -> str:
@@ -31,6 +35,8 @@ def canonical_sha256(data: Any) -> str:
 class ObbSafetyFloor:
     """
     Enforces a strict Zero-PII local safety floor before any state is logged or snapshotted.
+    Scans exact keys, compound key tokens (e.g. `user_email`, `driver_phone`), AND raw string
+    values (email addresses, phone numbers, SSNs/SINs, Luhn-valid payment cards).
     """
 
     DEFAULT_FORBIDDEN_KEYS: FrozenSet[str] = frozenset(
@@ -53,29 +59,94 @@ class ObbSafetyFloor:
         }
     )
 
+    COMPOUND_FORBIDDEN_TOKENS: FrozenSet[str] = frozenset(
+        {"ssn", "sin", "passport", "password", "email", "phone", "dob"}
+    )
+    COMPOUND_FORBIDDEN_SUBSTRINGS: Tuple[str, ...] = (
+        "social_security",
+        "secret_key",
+        "private_key",
+        "credit_card",
+        "card_number",
+        "phone_number",
+        "home_address",
+        "date_of_birth",
+    )
+
+    _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+    _PHONE_RE = re.compile(r"(?<!\w)(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]\d{3}[-.\s]\d{4}(?!\w)")
+    _SSN_RE = re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)")
+    _SIN_RE = re.compile(r"(?<!\d)\d{3}-\d{3}-\d{3}(?!\d)")
+    _CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
+
     def __init__(self, extra_forbidden_keys: Optional[FrozenSet[str]] = None) -> None:
         self.forbidden_keys = self.DEFAULT_FORBIDDEN_KEYS | (extra_forbidden_keys or frozenset())
 
+    @staticmethod
+    def _luhn_valid(digits: str) -> bool:
+        if not (13 <= len(digits) <= 19) or not digits.isdigit():
+            return False
+        total = 0
+        parity = len(digits) % 2
+        for idx, ch in enumerate(digits):
+            d = ord(ch) - 48
+            if idx % 2 == parity:
+                d *= 2
+                if d > 9:
+                    d -= 9
+            total += d
+        return (total % 10) == 0
+
+    def _is_forbidden_key(self, normalized: str) -> bool:
+        if normalized in self.forbidden_keys:
+            return True
+        for sub in self.COMPOUND_FORBIDDEN_SUBSTRINGS:
+            if sub in normalized:
+                return True
+        tokens = set(re.split(r"[^a-z0-9]+", normalized))
+        return bool(tokens & self.COMPOUND_FORBIDDEN_TOKENS)
+
+    def _scan_string_value(self, text: str, path: str) -> List[str]:
+        hits: List[str] = []
+        if not text:
+            return hits
+        if self._EMAIL_RE.search(text):
+            hits.append(f"{path}[value:email]")
+        if self._PHONE_RE.search(text):
+            hits.append(f"{path}[value:phone]")
+        if self._SSN_RE.search(text):
+            hits.append(f"{path}[value:ssn]")
+        if self._SIN_RE.search(text):
+            hits.append(f"{path}[value:sin]")
+        for match in self._CARD_CANDIDATE_RE.finditer(text):
+            digits = re.sub(r"[ -]", "", match.group(0))
+            if self._luhn_valid(digits):
+                hits.append(f"{path}[value:credit_card]")
+                break
+        return hits
+
     def scan_violations(self, payload: Any, path: str = "root") -> List[str]:
-        """Recursively scan a nested dict/list structure for forbidden PII keys."""
+        """Recursively scan nested dicts/lists/strings for forbidden PII keys and PII values."""
         violations: List[str] = []
         if isinstance(payload, dict):
             for k, v in payload.items():
                 normalized = str(k).strip().lower()
                 current_path = f"{path}.{k}"
-                if normalized in self.forbidden_keys:
+                if self._is_forbidden_key(normalized):
                     violations.append(current_path)
                 violations.extend(self.scan_violations(v, current_path))
-        elif isinstance(payload, list):
+        elif isinstance(payload, (list, tuple)):
             for idx, item in enumerate(payload):
                 violations.extend(self.scan_violations(item, f"{path}[{idx}]"))
+        elif isinstance(payload, str):
+            violations.extend(self._scan_string_value(payload, path))
         return violations
 
     def assert_clean(self, payload: Any) -> None:
-        """Raise ValueError if any forbidden PII key is present in the payload."""
+        """Raise ValueError if any forbidden PII key or PII value is present in the payload."""
         violations = self.scan_violations(payload)
         if violations:
-            raise ValueError(f"ObbSafetyFloor violation: forbidden PII fields detected at {violations}")
+            raise ValueError(f"ObbSafetyFloor violation: forbidden PII detected at {violations}")
 
 
 @dataclass(frozen=True)
@@ -155,6 +226,46 @@ class ObbLibraryLedger:
         return True
 
 
+def _compute_structural_delta(prev: Any, curr: Any) -> Dict[str, Any]:
+    """Compute a minimal structural delta transforming `prev` into `curr` (O(delta), not O(T))."""
+    if isinstance(prev, dict) and isinstance(curr, dict):
+        set_ops: Dict[str, Any] = {}
+        del_keys = [k for k in prev if k not in curr]
+        for k, v in curr.items():
+            if k not in prev:
+                set_ops[k] = {"__delta__": "replace", "value": copy.deepcopy(v)}
+            elif prev[k] != v:
+                set_ops[k] = _compute_structural_delta(prev[k], v)
+        return {"__delta__": "dict", "set": set_ops, "del": del_keys}
+    if isinstance(prev, list) and isinstance(curr, list):
+        if len(curr) >= len(prev) and curr[: len(prev)] == prev:
+            return {"__delta__": "list_append", "items": copy.deepcopy(curr[len(prev) :])}
+        return {"__delta__": "replace", "value": copy.deepcopy(curr)}
+    return {"__delta__": "replace", "value": copy.deepcopy(curr)}
+
+
+def _apply_structural_delta(target: Any, delta: Dict[str, Any]) -> Any:
+    """Apply a structural delta in-place to `target` and return the updated value."""
+    kind = delta.get("__delta__")
+    if kind == "replace":
+        return copy.deepcopy(delta["value"])
+    if kind == "dict" and isinstance(target, dict):
+        for k in delta.get("del", ()):
+            target.pop(k, None)
+        for k, sub in delta.get("set", {}).items():
+            if k in target and isinstance(sub, dict) and "__delta__" in sub:
+                target[k] = _apply_structural_delta(target[k], sub)
+            elif isinstance(sub, dict) and sub.get("__delta__") == "replace":
+                target[k] = copy.deepcopy(sub["value"])
+            else:
+                target[k] = copy.deepcopy(sub)
+        return target
+    if kind == "list_append" and isinstance(target, list):
+        target.extend(copy.deepcopy(delta.get("items", ())))
+        return target
+    return copy.deepcopy(delta.get("value", target))
+
+
 @dataclass(frozen=True)
 class StateSnapshot:
     snapshot_id: str
@@ -164,20 +275,35 @@ class StateSnapshot:
     state_copy: Dict[str, Any]
 
 
+@dataclass(frozen=True)
+class _SnapshotRecord:
+    index: int
+    snapshot_id: str
+    state_hash: str
+    ledger_head_hash: str
+    timestamp_utc: str
+
+
 class ObbUndoEngine:
     """
-    Manages immutable state snapshots and provides 1-step atomic rollback
-    with cryptographic integrity verification.
+    Manages state snapshots via an O(T) structural delta + periodic checkpoint log
+    (eliminating O(T^2) deepcopy snapshot bloat) and provides exact multi-step
+    atomic rollback with cryptographic integrity verification.
     """
 
     def __init__(
         self,
         initial_state: Optional[Dict[str, Any]] = None,
         ledger: Optional[ObbLibraryLedger] = None,
+        checkpoint_interval: int = 32,
     ) -> None:
         self.ledger = ledger or ObbLibraryLedger()
-        self._snapshots: Dict[str, StateSnapshot] = {}
+        self.checkpoint_interval = max(1, int(checkpoint_interval))
+        self._records: Dict[str, _SnapshotRecord] = {}
+        self._checkpoints: Dict[int, Dict[str, Any]] = {}
+        self._deltas: List[Dict[str, Any]] = []
         self._history_order: List[str] = []
+        self._head_index: int = -1
         self._current_state: Dict[str, Any] = {}
         if initial_state is not None:
             self.commit("INITIAL_STATE", initial_state)
@@ -186,48 +312,280 @@ class ObbUndoEngine:
     def current_state(self) -> Dict[str, Any]:
         return copy.deepcopy(self._current_state)
 
+    def _state_ref(self) -> Dict[str, Any]:
+        """Internal read-only reference to live state (avoids redundant deep copies on reads)."""
+        return self._current_state
+
+    def _reconstruct_state_at(self, index: int) -> Dict[str, Any]:
+        """Reconstruct the exact state at `index` from nearest checkpoint + at most K-1 deltas."""
+        base_idx = (index // self.checkpoint_interval) * self.checkpoint_interval
+        state = copy.deepcopy(self._checkpoints[base_idx])
+        for step in range(base_idx + 1, index + 1):
+            state = _apply_structural_delta(state, self._deltas[step])
+        return state
+
     def commit(self, label: str, new_state: Dict[str, Any]) -> StateSnapshot:
-        """Validate, log, and snapshot a new state."""
+        """Validate, log, and record a compact structural delta (with periodic checkpoints)."""
         entry = self.ledger.append(label, new_state)
-        frozen_copy = copy.deepcopy(new_state)
-        s_hash = canonical_sha256(frozen_copy)
+        idx = len(self._deltas)
+        if idx == 0 or (idx % self.checkpoint_interval) == 0:
+            delta = (
+                {"__delta__": "replace", "value": {}}
+                if idx == 0
+                else _compute_structural_delta(self._current_state, new_state)
+            )
+            checkpoint_copy = copy.deepcopy(new_state)
+            self._checkpoints[idx] = checkpoint_copy
+            self._deltas.append(delta)
+            self._current_state = copy.deepcopy(checkpoint_copy)
+        else:
+            delta = _compute_structural_delta(self._current_state, new_state)
+            self._deltas.append(delta)
+            self._current_state = _apply_structural_delta(self._current_state, delta)
+
+        s_hash = entry.payload_hash
         snap_id = f"SNAP-{entry.sequence:04d}-{s_hash[:10].upper()}"
-        snapshot = StateSnapshot(
+        rec = _SnapshotRecord(
+            index=idx,
             snapshot_id=snap_id,
             state_hash=s_hash,
             ledger_head_hash=entry.entry_hash,
             timestamp_utc=entry.timestamp_utc,
-            state_copy=frozen_copy,
         )
-        self._snapshots[snap_id] = snapshot
+        self._records[snap_id] = rec
         self._history_order.append(snap_id)
-        self._current_state = copy.deepcopy(frozen_copy)
-        return snapshot
+        self._head_index = idx
+        return StateSnapshot(
+            snapshot_id=snap_id,
+            state_hash=s_hash,
+            ledger_head_hash=entry.entry_hash,
+            timestamp_utc=entry.timestamp_utc,
+            state_copy=dict(self._current_state),
+        )
 
     def undo(self, target_snapshot_id: Optional[str] = None) -> StateSnapshot:
         """
-        Atomically restore state to a specific snapshot ID (or the immediately previous snapshot).
-        Verifies snapshot hash integrity prior to restoration.
+        Atomically restore state to a specific snapshot ID (or step backward one snapshot
+        from the current head pointer). Verifies reconstructed hash integrity prior to restore.
         """
         if not self._history_order:
             raise RuntimeError("No snapshots available to undo.")
 
         if target_snapshot_id is None:
-            if len(self._history_order) < 2:
+            if self._head_index <= 0:
                 raise RuntimeError("Already at the earliest snapshot; cannot undo further.")
-            target_snapshot_id = self._history_order[-2]
+            target_idx = self._head_index - 1
+            target_snapshot_id = self._history_order[target_idx]
 
-        if target_snapshot_id not in self._snapshots:
+        if target_snapshot_id not in self._records:
             raise KeyError(f"Snapshot '{target_snapshot_id}' not found.")
 
-        snapshot = self._snapshots[target_snapshot_id]
-        actual_hash = canonical_sha256(snapshot.state_copy)
-        if actual_hash != snapshot.state_hash:
+        rec = self._records[target_snapshot_id]
+        reconstructed = self._reconstruct_state_at(rec.index)
+        actual_hash = canonical_sha256(reconstructed)
+        if actual_hash != rec.state_hash:
             raise ValueError(f"Snapshot integrity check failed for {target_snapshot_id}")
 
-        self.ledger.append(f"ATOMIC_UNDO_TO:{target_snapshot_id}", snapshot.state_copy)
-        self._current_state = copy.deepcopy(snapshot.state_copy)
-        return snapshot
+        self.ledger.append(f"ATOMIC_UNDO_TO:{target_snapshot_id}", reconstructed)
+        self._current_state = reconstructed
+        self._head_index = rec.index
+        return StateSnapshot(
+            snapshot_id=rec.snapshot_id,
+            state_hash=rec.state_hash,
+            ledger_head_hash=rec.ledger_head_hash,
+            timestamp_utc=rec.timestamp_utc,
+            state_copy=copy.deepcopy(reconstructed),
+        )
+
+
+# ==============================================================================
+# BRIDGE 2: OPTIONAL EARTHSNAIL / TRIAD-CORE DISCRETE MORSE VELOCITY HOOK
+# ==============================================================================
+
+TRIAD_MORSE_NOMINAL = 0
+TRIAD_MORSE_PENDING_IMPULSE = 1
+TRIAD_MORSE_STEP_MANEUVER = 2
+TRIAD_MORSE_GLINT_REJECTED = 3
+ES_PICK_MORSE = 4
+
+
+class TriadMorseStateC(ctypes.Structure):
+    """Exact 64-byte C-ABI layout matching `triad_core.h:116-131` (`TriadMorseState`)."""
+
+    _fields_ = [
+        ("v_curr", ctypes.c_float),
+        ("v_prev1", ctypes.c_float),
+        ("v_prev2", ctypes.c_float),
+        ("pending_v", ctypes.c_float),
+        ("variance", ctypes.c_float),
+        ("chi2_threshold", ctypes.c_float),
+        ("tau_ref_ns", ctypes.c_uint64),
+        ("pending_dt_ns", ctypes.c_uint64),
+        ("pending_nis", ctypes.c_float),
+        ("gate_status", ctypes.c_int32),
+        ("total_glints", ctypes.c_uint32),
+        ("total_steps", ctypes.c_uint32),
+        ("initialized", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint8 * 4),
+    ]
+
+
+def evaluate_velocity_morse_gate(
+    velocity_series: Sequence[float],
+    *,
+    sampling_rate_hz: float = 1.0,
+    delta_t_ns: int = 1_000_000_000,
+    chi2_threshold: float = 9.0,
+) -> Dict[str, Any]:
+    """Evaluate a velocity-gradient series using optional DarkSnail Morse hooks:
+      1. `earthsnail` C-ABI `es_pick_arrivals(..., ES_PICK_MORSE=4, ...)` when `EARTHSNAIL_LIB` is set
+      2. `triad-core` C-ABI `morse_gate_step_1d_f32(&state, obs, dt_ns)` when `TRIAD_CORE_LIB` is set
+      3. Pure-Python 3-point Discrete Morse innovation gate with 1-sample causal deferral fallback
+
+    Distinguishes an isolated 1-sample telemetry glitch (`GLINT_REJECTED`) from a sustained
+    bank-run / flash-drain regime step (`STEP_MANEUVER`).
+    """
+    vals = [float(x) for x in velocity_series if math.isfinite(float(x))]
+    if not vals:
+        return {
+            "backend": "pure_python_morse",
+            "gate_status": TRIAD_MORSE_NOMINAL,
+            "effective_gradient_norm": 0.0,
+            "glints_rejected": 0,
+            "steps_detected": 0,
+            "pick_index": -1,
+        }
+
+    # 1. Optional EarthSnail C-ABI `es_pick_arrivals` (ES_PICK_MORSE = 4)
+    es_lib_path = os.environ.get("EARTHSNAIL_LIB", "").strip()
+    if es_lib_path and os.path.exists(es_lib_path) and len(vals) >= 4:
+        try:
+            lib = ctypes.CDLL(es_lib_path)
+            fn = lib.es_pick_arrivals
+            fn.argtypes = [
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.c_size_t,
+                ctypes.c_double,
+                ctypes.c_uint32,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.POINTER(ctypes.c_int64),
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double),
+            ]
+            fn.restype = ctypes.c_int32
+            n = len(vals)
+            arr = (ctypes.c_double * n)(*vals)
+            pick_idx = ctypes.c_int64(-1)
+            peak_metric = ctypes.c_double(0.0)
+            rc = int(
+                fn(
+                    arr,
+                    n,
+                    float(sampling_rate_hz),
+                    ES_PICK_MORSE,
+                    float(chi2_threshold),
+                    0.0,
+                    0.0,
+                    ctypes.byref(pick_idx),
+                    ctypes.byref(peak_metric),
+                    None,
+                )
+            )
+            if rc == 0:
+                pidx = int(pick_idx.value)
+                step_detected = pidx >= 0
+                eff_grad = abs(vals[pidx]) if step_detected else abs(vals[-1])
+                return {
+                    "backend": "earthsnail_ctypes",
+                    "gate_status": TRIAD_MORSE_STEP_MANEUVER if step_detected else TRIAD_MORSE_NOMINAL,
+                    "effective_gradient_norm": eff_grad,
+                    "glints_rejected": 0,
+                    "steps_detected": 1 if step_detected else 0,
+                    "pick_index": pidx,
+                    "peak_metric": float(peak_metric.value),
+                }
+        except Exception:
+            pass
+
+    # 2. Optional Triad-Core C-ABI `morse_gate_step_1d_f32`
+    tc_lib_path = os.environ.get("TRIAD_CORE_LIB", "").strip()
+    if tc_lib_path and os.path.exists(tc_lib_path):
+        try:
+            lib = ctypes.CDLL(tc_lib_path)
+            fn = lib.morse_gate_step_1d_f32
+            fn.argtypes = [ctypes.POINTER(TriadMorseStateC), ctypes.c_float, ctypes.c_uint64]
+            fn.restype = ctypes.c_int32
+            st = TriadMorseStateC()
+            st.variance = 0.05
+            st.chi2_threshold = float(chi2_threshold)
+            st.tau_ref_ns = int(delta_t_ns)
+            last_code = TRIAD_MORSE_NOMINAL
+            for obs in vals:
+                code = int(fn(ctypes.byref(st), ctypes.c_float(obs), ctypes.c_uint64(delta_t_ns)))
+                if code >= 0:
+                    last_code = code
+            eff_grad = abs(float(st.v_curr))
+            return {
+                "backend": "triad_core_ctypes",
+                "gate_status": last_code,
+                "effective_gradient_norm": eff_grad,
+                "glints_rejected": int(st.total_glints),
+                "steps_detected": int(st.total_steps),
+                "pick_index": len(vals) - 1 if st.total_steps > 0 else -1,
+            }
+        except Exception:
+            pass
+
+    # 3. Pure-Python 3-point Discrete Morse innovation gate with 1-sample causal deferral
+    v_curr = vals[0]
+    variance = 0.05
+    pending_v: Optional[float] = None
+    gate_status = TRIAD_MORSE_NOMINAL
+    total_glints = 0
+    total_steps = 0
+    pick_index = -1
+
+    for idx in range(1, len(vals)):
+        obs = vals[idx]
+        if pending_v is not None:
+            # Causal 1-sample verification: did the innovation persist or revert to baseline?
+            err_from_base = abs(obs - v_curr)
+            err_from_pending = abs(obs - pending_v)
+            if err_from_pending <= 0.5 * max(err_from_base, 1e-6) or (
+                (obs - v_curr) * (pending_v - v_curr) > 0.0
+                and ((obs - v_curr) ** 2) / max(variance, 1e-4) >= chi2_threshold
+            ):
+                v_curr = obs
+                pending_v = None
+                gate_status = TRIAD_MORSE_STEP_MANEUVER
+                total_steps += 1
+                pick_index = idx
+            else:
+                pending_v = None
+                v_curr = 0.8 * v_curr + 0.2 * obs
+                gate_status = TRIAD_MORSE_GLINT_REJECTED
+                total_glints += 1
+        else:
+            innov = obs - v_curr
+            nis = (innov * innov) / max(variance, 1e-4)
+            if nis >= chi2_threshold:
+                pending_v = obs
+                gate_status = TRIAD_MORSE_PENDING_IMPULSE
+            else:
+                v_curr = 0.8 * v_curr + 0.2 * obs
+                variance = max(0.01, 0.85 * variance + 0.15 * (innov * innov))
+                gate_status = TRIAD_MORSE_NOMINAL
+
+    return {
+        "backend": "pure_python_morse",
+        "gate_status": gate_status,
+        "effective_gradient_norm": abs(v_curr),
+        "glints_rejected": total_glints,
+        "steps_detected": total_steps,
+        "pick_index": pick_index,
+    }
 
 
 class DefinitionRugPullError(ValueError):
@@ -333,10 +691,11 @@ class ObbSevenDimensionalEscrowEngine:
             {"books": copy.deepcopy(default_books), "escrows": {}}
         )
         self._receipts: Dict[str, SevenDimensionalReceipt] = {}
+        self._escrow_undo_stack: Dict[str, List[str]] = {}
 
     @property
     def books(self) -> Dict[str, float]:
-        return copy.deepcopy(self.undo_engine.current_state.get("books", {}))
+        return dict(self.undo_engine._state_ref().get("books", {}))
 
     @property
     def receipts(self) -> List[SevenDimensionalReceipt]:
@@ -382,10 +741,13 @@ class ObbSevenDimensionalEscrowEngine:
 
     @staticmethod
     def apply_ladyzhenskaya_viscosity(
-        velocity_gradient_norm: float,
+        velocity_gradient_norm: float = 0.1,
         nu_0: float = 0.01,
         nu_1: float = 0.50,
         critical_arrest_threshold: float = 2.0,
+        *,
+        velocity_series: Optional[Sequence[float]] = None,
+        sampling_rate_hz: float = 1.0,
     ) -> float:
         """
         R-Verb #3: Olga Ladyzhenskaya's (1967) Nonlinear Viscosity Regularizer
@@ -394,11 +756,24 @@ class ObbSevenDimensionalEscrowEngine:
         - Gentle honest co-op clearing (|∇u| = 0.1) -> ν_eff = 0.015 (smooth liquid flow).
         - High-velocity flash rug-pull / bank-run spike (|∇u| = 4.0) -> ν_eff = 8.01
           (instantly stiffens into solid Oobleck body armor and arrests the blow-up singularity!).
+        - Bridge 2: When `velocity_series` is supplied, routes through the optional
+          `earthsnail` (`ES_PICK_MORSE`) / `triad-core` (`morse_gate_step_1d_f32`) / pure-Python
+          3-point Discrete Morse innovation gate to reject isolated 1-sample telemetry glints
+          while arresting sustained regime-step withdrawal spikes.
         """
-        nu_eff = round(nu_0 + nu_1 * (velocity_gradient_norm ** 2), 4)
+        eff_grad = float(velocity_gradient_norm)
+        morse_note = ""
+        if velocity_series is not None:
+            morse_res = evaluate_velocity_morse_gate(
+                velocity_series, sampling_rate_hz=sampling_rate_hz
+            )
+            eff_grad = float(morse_res["effective_gradient_norm"])
+            morse_note = f" [morse={morse_res['backend']}, status={morse_res['gate_status']}]"
+
+        nu_eff = round(nu_0 + nu_1 * (eff_grad ** 2), 4)
         if nu_eff >= critical_arrest_threshold:
             raise LadyzhenskayaViscosityArrestError(
-                f"[OLGA LADYZHENSKAYA NONLINEAR VISCOSITY ARREST] Velocity gradient |∇u|={velocity_gradient_norm:.2f} "
+                f"[OLGA LADYZHENSKAYA NONLINEAR VISCOSITY ARREST{morse_note}] Velocity gradient |∇u|={eff_grad:.2f} "
                 f"spiked effective viscosity to ν_eff = {nu_eff:.4f} (>= {critical_arrest_threshold:.2f} Oobleck Armor threshold). "
                 "Flash-withdrawal / singularity blow-up mathematically arrested; Global Regularity preserved!"
             )
@@ -437,6 +812,7 @@ class ObbSevenDimensionalEscrowEngine:
         mass_gap_cad = self.enforce_yang_mills_mass_gap(amount_cad, deal_vec)
         nu_eff = self.apply_ladyzhenskaya_viscosity(velocity_gradient_norm)
 
+        pre_snap_id = self.undo_engine._history_order[self.undo_engine._head_index] if self.undo_engine._history_order else None
         state = self.undo_engine.current_state
         books = state["books"]
         if debit_institution not in books or credit_institution not in books:
@@ -498,6 +874,8 @@ class ObbSevenDimensionalEscrowEngine:
             ladyzhenskaya_effective_viscosity=nu_eff,
         )
         self._receipts[escrow_id] = receipt
+        if pre_snap_id is not None:
+            self._escrow_undo_stack.setdefault(escrow_id, []).append(pre_snap_id)
         return receipt
 
     def release_escrow(
@@ -540,6 +918,7 @@ class ObbSevenDimensionalEscrowEngine:
                 "Retroactive redefinition of contract/ontology terms is forbidden."
             )
 
+        pre_snap_id = self.undo_engine._history_order[self.undo_engine._head_index] if self.undo_engine._history_order else None
         state = self.undo_engine.current_state
         state["books"][prior.credit_institution] = round(
             state["books"][prior.credit_institution] + prior.amount_cad, 2
@@ -574,18 +953,22 @@ class ObbSevenDimensionalEscrowEngine:
             ladyzhenskaya_effective_viscosity=prior.ladyzhenskaya_effective_viscosity,
         )
         self._receipts[escrow_id] = released_receipt
+        if pre_snap_id is not None:
+            self._escrow_undo_stack.setdefault(escrow_id, []).append(pre_snap_id)
         return released_receipt
 
     def undo_last_escrow_action(self, escrow_id: str) -> SevenDimensionalReceipt:
         """
-        Atomically rolls back the last state transition using ObbUndoEngine (Node 2 Reversibility),
-        restoring balances without a 'banking services have been restored' outage.
+        Atomically rolls back the last state transition for `escrow_id` using ObbUndoEngine
+        (Node 2 Reversibility), targeting that escrow's pre-action snapshot cleanly.
         """
         if escrow_id not in self._receipts:
             raise KeyError(f"Escrow '{escrow_id}' not found.")
         prior = self._receipts[escrow_id]
-        snap = self.undo_engine.undo()
-        state = self.undo_engine.current_state
+        stack = self._escrow_undo_stack.get(escrow_id)
+        target_snap = stack.pop() if stack else None
+        snap = self.undo_engine.undo(target_snap)
+        state = self.undo_engine._state_ref()
         esc_state = state.get("escrows", {}).get(escrow_id)
         new_status = esc_state["status"] if esc_state else "ROLLED_BACK_UNDO"
 
@@ -751,25 +1134,27 @@ class TwiftMessageBus:
         return round(cad_amount / cls.PAR_UNIT_CAD, 6)
 
     def _save_checkpoint(self) -> None:
-        snap_id = self.escrow_engine.undo_engine._history_order[-1]
-        self._checkpoints.append((snap_id, copy.deepcopy(self.escrow_engine._receipts)))
+        head_idx = self.escrow_engine.undo_engine._head_index
+        snap_id = self.escrow_engine.undo_engine._history_order[head_idx]
+        # Shallow dict copy of frozen SevenDimensionalReceipt dataclasses (O(E) refs, zero deep copies!)
+        self._checkpoints.append((snap_id, dict(self.escrow_engine._receipts)))
 
     @property
     def identities(self) -> Dict[str, TwiftIdentityRecord]:
-        raw = self.escrow_engine.undo_engine.current_state.get("twift_identities", {})
+        raw = self.escrow_engine.undo_engine._state_ref().get("twift_identities", {})
         return {k: TwiftIdentityRecord(**v) for k, v in raw.items()}
 
     @property
     def messages(self) -> List[TwiftIsoMessage]:
-        raw = self.escrow_engine.undo_engine.current_state.get("twift_messages", [])
+        raw = self.escrow_engine.undo_engine._state_ref().get("twift_messages", [])
         return [TwiftIsoMessage(**m) for m in raw]
 
     @property
     def bookings(self) -> Dict[str, Dict[str, Any]]:
-        return self.escrow_engine.undo_engine.current_state.get("twift_bookings", {})
+        return copy.deepcopy(self.escrow_engine.undo_engine._state_ref().get("twift_bookings", {}))
 
     def bond_positions_for(self, twift_code: str) -> List[FractionalBondPosition]:
-        raw_bonds = self.escrow_engine.undo_engine.current_state.get("twift_bonds", {})
+        raw_bonds = self.escrow_engine.undo_engine._state_ref().get("twift_bonds", {})
         buckets = raw_bonds.get(twift_code, {})
         positions: List[FractionalBondPosition] = []
         for bucket_name in (
@@ -917,13 +1302,12 @@ class TwiftMessageBus:
             "stake_bond_cad": round(stake_bond_cad, 2),
             "reason": reason,
             "definition_version": definition_version,
-            "definition_terms": copy.deepcopy(definition_terms),
+            "definition_terms": dict(definition_terms),
             "status": "BOOKED_ESCROW_LOCKED",
             "ricardian_receipt_hash": receipt.ricardian_receipt_hash,
         }
         state["twift_bookings"][booking_id] = booking_record
 
-        snap = self.escrow_engine.undo_engine.commit(f"TWIFT_PAIN_001:{booking_id}", state)
         msg = TwiftIsoMessage(
             msg_id=msg_id,
             iso_type="twift.pain.001",
@@ -939,13 +1323,12 @@ class TwiftMessageBus:
             definition_version=definition_version,
             status="BOOKED_ESCROW_LOCKED",
             ricardian_receipt_hash=receipt.ricardian_receipt_hash,
-            ledger_entry_hash=snap.ledger_head_hash,
-            undo_snapshot_id=snap.snapshot_id,
+            ledger_entry_hash=self.escrow_engine.undo_engine.ledger.head_hash,
+            undo_snapshot_id=receipt.undo_snapshot_id,
             timestamp_utc=now_utc,
         )
-        state_with_msg = self.escrow_engine.undo_engine.current_state
-        state_with_msg["twift_messages"].append(asdict(msg))
-        self.escrow_engine.undo_engine.commit(f"TWIFT_TAPE_APPEND:{msg_id}", state_with_msg)
+        state["twift_messages"].append(asdict(msg))
+        self.escrow_engine.undo_engine.commit(f"TWIFT_PAIN_001:{booking_id}", state)
         return msg
 
     def attest_fulfillment(
@@ -975,7 +1358,7 @@ class TwiftMessageBus:
         seq = len(state["twift_messages"]) + 1
         msg_id = f"MSG-TSMT019-{seq:04d}"
         now_utc = datetime.now(timezone.utc).isoformat()
-        snap = self.escrow_engine.undo_engine.commit(f"TWIFT_TSMT_019:{booking_id}", state)
+        head_snap = self.escrow_engine.undo_engine._history_order[self.escrow_engine.undo_engine._head_index]
         msg = TwiftIsoMessage(
             msg_id=msg_id,
             iso_type="twift.tsmt.019",
@@ -991,13 +1374,12 @@ class TwiftMessageBus:
             definition_version=bk["definition_version"],
             status=new_status,
             ricardian_receipt_hash=bk["ricardian_receipt_hash"],
-            ledger_entry_hash=snap.ledger_head_hash,
-            undo_snapshot_id=snap.snapshot_id,
+            ledger_entry_hash=self.escrow_engine.undo_engine.ledger.head_hash,
+            undo_snapshot_id=head_snap,
             timestamp_utc=now_utc,
         )
-        state2 = self.escrow_engine.undo_engine.current_state
-        state2["twift_messages"].append(asdict(msg))
-        self.escrow_engine.undo_engine.commit(f"TWIFT_TAPE_APPEND:{msg_id}", state2)
+        state["twift_messages"].append(asdict(msg))
+        self.escrow_engine.undo_engine.commit(f"TWIFT_TSMT_019:{booking_id}", state)
         return msg
 
     def settle_booking(
@@ -1014,12 +1396,16 @@ class TwiftMessageBus:
         unlocks the requester's fractional bond surety stake, and sweeps tax_sweep_pct (default 20%)
         of the contract worker's gross payout directly into a 6-decimal Fractional T-Bill reserve.
         """
-        state_check = self.escrow_engine.undo_engine.current_state
+        state_check = self.escrow_engine.undo_engine._state_ref()
         if booking_id not in state_check["twift_bookings"]:
             raise KeyError(f"Booking '{booking_id}' not found.")
         bk_check = state_check["twift_bookings"][booking_id]
         if bk_check["status"] == "SETTLED":
             raise RuntimeError(f"Booking '{booking_id}' is already settled.")
+        if bk_check["status"] == "DISPUTE_DECIDABLE_HOLD":
+            raise RuntimeError(f"Booking '{booking_id}' is in DISPUTE_DECIDABLE_HOLD; cannot settle until resolved.")
+        if not (0.0 <= float(tax_sweep_pct) <= 100.0):
+            raise ValueError(f"tax_sweep_pct must be within [0, 100], got {tax_sweep_pct}.")
 
         self._save_checkpoint()
 
@@ -1070,8 +1456,6 @@ class TwiftMessageBus:
         seq = len(state["twift_messages"]) + 1
         msg_id = f"MSG-PACS008-{seq:04d}"
         now_utc = datetime.now(timezone.utc).isoformat()
-        snap = self.escrow_engine.undo_engine.commit(f"TWIFT_PACS_008:{booking_id}", state)
-
         msg = TwiftIsoMessage(
             msg_id=msg_id,
             iso_type="twift.pacs.008",
@@ -1087,13 +1471,12 @@ class TwiftMessageBus:
             definition_version=active_definition_version,
             status="SETTLED",
             ricardian_receipt_hash=released.ricardian_receipt_hash,
-            ledger_entry_hash=snap.ledger_head_hash,
-            undo_snapshot_id=snap.snapshot_id,
+            ledger_entry_hash=self.escrow_engine.undo_engine.ledger.head_hash,
+            undo_snapshot_id=released.undo_snapshot_id,
             timestamp_utc=now_utc,
         )
-        state2 = self.escrow_engine.undo_engine.current_state
-        state2["twift_messages"].append(asdict(msg))
-        self.escrow_engine.undo_engine.commit(f"TWIFT_TAPE_APPEND:{msg_id}", state2)
+        state["twift_messages"].append(asdict(msg))
+        self.escrow_engine.undo_engine.commit(f"TWIFT_PACS_008:{booking_id}", state)
         return msg
 
     def export_worker_camt053(self, worker_twift: str) -> Dict[str, Any]:
