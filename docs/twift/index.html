@@ -259,10 +259,19 @@
       return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, "0")).join("");
     }
 
+    function escapeHtml(val) {
+      return String(val ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
     function setBanner(msg, isErr = false) {
       const el = document.getElementById("banner");
       el.className = isErr ? "banner err" : "banner";
-      el.innerHTML = msg;
+      el.textContent = msg;
     }
 
     function loadPreset(kind) {
@@ -285,7 +294,7 @@
         document.getElementById("inpScope").value = "Community Hall Panel Inspection & Breaker Replacement";
         document.getElementById("inpWarts").value = "Parts pickup on Route 90 (+20m ETA disclosed upfront).";
       }
-      setBanner("<strong>Preset Loaded:</strong> Review terms and click <em>Mint &amp; Settle 11D Deal</em>.");
+      setBanner("Preset Loaded: Review terms and click Mint & Settle 11D Deal.");
     }
 
     async function mintAndSettle() {
@@ -297,7 +306,7 @@
       const warts = document.getElementById("inpWarts").value.trim();
 
       if (!payer.startsWith("TWIFT://") || !worker.startsWith("TWIFT://") || gross <= 0) {
-        setBanner("<strong>Validation Blocked:</strong> Both counterparties must use valid <code>TWIFT://</code> addresses and positive amount.", true);
+        setBanner("Validation Blocked: Both counterparties must use valid TWIFT:// addresses and positive amount.", true);
         return;
       }
 
@@ -346,20 +355,20 @@
 
       await render();
       setBanner(
-        `<strong>✅ 11D Deal Settled (${bookingId}):</strong> Net cash <code>$${netCashCad.toFixed(2)}</code> + Tax/Reserve T-Bill Sweep <code>$${taxSweepCad.toFixed(2)}</code> (<code>${tbillUnits6Dec.toFixed(6)}</code> par units). Upfront [D] disclosure set surety stake to <code>${honestyBondPct}%</code> ($${suretyStakeCad.toFixed(2)}).`
+        `✅ 11D Deal Settled (${bookingId}): Net cash $${netCashCad.toFixed(2)} + Tax/Reserve T-Bill Sweep $${taxSweepCad.toFixed(2)} (${tbillUnits6Dec.toFixed(6)} par units). Upfront [D] disclosure set surety stake to ${honestyBondPct}% ($${suretyStakeCad.toFixed(2)}).`
       );
     }
 
     function simulateSybil() {
       setBanner(
-        "<strong>🛡️ [TWIFT SYBIL DEFENSE BLOCKED]:</strong> Initiator <code>TWIFT://burner.sybil.bot.999</code> has zero Auditable First Identity root commitment and <code>0.000000</code> Fractional T-Bill surety stake. Spoofed booking / double-broker attempt rejected before touching the ledger.",
+        "🛡️ [TWIFT SYBIL DEFENSE BLOCKED]: Initiator TWIFT://burner.sybil.bot.999 has zero Auditable First Identity root commitment and 0.000000 Fractional T-Bill surety stake. Spoofed booking / double-broker attempt rejected before touching the ledger.",
         true
       );
     }
 
     function simulateRugPull() {
       setBanner(
-        "<strong>🛡️ [DIMENSION 7 DEFINITION RUG-PULL BLOCKED]:</strong> Work order was locked under <code>TWIFT-11D-DEF-v1.0</code>, but settlement attempted to mutate payout schema to <code>v1.1-RETROACTIVE-DISCOUNT</code>. Ricardian hash mismatch — contract skim rejected.",
+        "🛡️ [DIMENSION 7 DEFINITION RUG-PULL BLOCKED]: Work order was locked under TWIFT-11D-DEF-v1.0, but settlement attempted to mutate payout schema to v1.1-RETROACTIVE-DISCOUNT. Ricardian hash mismatch — contract skim rejected.",
         true
       );
     }
@@ -368,19 +377,19 @@
       const grad = 4.0;
       const nuEff = (0.01 + 0.5 * grad * grad).toFixed(4);
       setBanner(
-        `<strong>🌊 [OLGA LADYZHENSKAYA VISCOSITY ARREST]:</strong> Flash-drain velocity gradient <code>|∇u| = ${grad.toFixed(2)}</code> spiked effective viscosity to <code>ν_eff = ${nuEff}</code> (&ge; 2.00 threshold). Ledger stiffened into solid Oobleck armor — flash rug-pull halted automatically.`,
+        `🌊 [OLGA LADYZHENSKAYA VISCOSITY ARREST]: Flash-drain velocity gradient |∇u| = ${grad.toFixed(2)} spiked effective viscosity to ν_eff = ${nuEff} (>= 2.00 threshold). Ledger stiffened into solid Oobleck armor — flash rug-pull halted automatically.`,
         true
       );
     }
 
     async function undoLast() {
       if (historyStack.length === 0) {
-        setBanner("<strong>ℹ️ Undo Engine:</strong> Already at initial genesis snapshot.", false);
+        setBanner("ℹ️ Undo Engine: Already at initial genesis snapshot.", false);
         return;
       }
       state = historyStack.pop();
       await render();
-      setBanner("<strong>↶ 1-Click Atomic Undo Executed:</strong> Cash balances, 6-decimal Fractional T-Bill buckets, and SHA-256 chain rolled back cleanly.");
+      setBanner("↶ 1-Click Atomic Undo Executed: Cash balances, 6-decimal Fractional T-Bill buckets, and SHA-256 chain rolled back cleanly.");
     }
 
     async function buildCamt053() {
@@ -429,16 +438,16 @@
       } else {
         tbody.innerHTML = state.messages.map(m => `
           <tr>
-            <td><code>${m.iso_type}</code><br><small>${m.msg_id}</small></td>
-            <td><strong>${m.booking_id}</strong><br><small><code>${m.definition_version}</code></small></td>
-            <td><small>From:</small> <code>${m.payer_twift}</code><br><small>To:</small> <code>${m.worker_twift}</code></td>
+            <td><code>${escapeHtml(m.iso_type)}</code><br><small>${escapeHtml(m.msg_id)}</small></td>
+            <td><strong>${escapeHtml(m.booking_id)}</strong><br><small><code>${escapeHtml(m.definition_version)}</code></small></td>
+            <td><small>From:</small> <code>${escapeHtml(m.payer_twift)}</code><br><small>To:</small> <code>${escapeHtml(m.worker_twift)}</code></td>
             <td>
               Gross: <strong>$${m.gross_cad.toFixed(2)}</strong><br>
               <small>Cash: $${m.net_cash_cad.toFixed(2)} · T-Bill: $${m.tax_sweep_cad.toFixed(2)} (<code>${m.tbill_units_6dec.toFixed(6)}</code>)</small>
             </td>
             <td>
-              <small>[D] Surety: <strong>${m.honesty_bond_pct}%</strong> ($${m.surety_stake_cad.toFixed(2)}) · ν_eff=${m.nu_eff}</small><br>
-              <code>ricardian:${m.ricardian_hash.slice(0, 14)}...</code>
+              <small>[D] Surety: <strong>${m.honesty_bond_pct}%</strong> ($${m.surety_stake_cad.toFixed(2)}) · ν_eff=${escapeHtml(m.nu_eff)}</small><br>
+              <code>ricardian:${escapeHtml(m.ricardian_hash.slice(0, 14))}...</code>
             </td>
           </tr>
         `).join("");

@@ -11,12 +11,13 @@ self-serve Freemium web application for Product Hunt and local small businesses:
   and co-op patronage dividends that subsidize the Community Free Tier.
 """
 import hashlib
+import html as _html
 import json
 import os
 import sqlite3
 import sys
 from datetime import datetime
-from flask import Flask, g, render_template_string, request, redirect, url_for, flash
+from flask import Flask, g, jsonify, render_template_string, request, redirect, url_for, flash
 
 # Import the core semantic git engine from parent directory
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -33,12 +34,36 @@ from obbe_ontology_adapters import (
     KuzuCypherUndoAdapter,
     OboOwlCurieShieldAdapter,
 )
+from obb_security import (
+    resolve_secret_key,
+    configure_session_cookies,
+    configure_sqlite_wal,
+    install_csrf_protection,
+)
+from obb_api import create_api_v1_blueprint
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("OBB_SECRET", "obb-prototype-dev-key")
+app.secret_key = resolve_secret_key("obb-undo")
 app.config["DB_PATH"] = os.environ.get(
     "OBB_UNDO_DB", os.path.join(os.path.dirname(__file__), "obb_undo.db")
 )
+configure_session_cookies(app)
+install_csrf_protection(app)
+
+
+@app.after_request
+def _apply_undo_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'none'; frame-ancestors 'none'",
+    )
+    return response
+
+
+def _esc(val) -> str:
+    return _html.escape("" if val is None else str(val), quote=True)
 
 FREEMIUM_TIERS = {
     "free": {
@@ -93,6 +118,9 @@ CREATE TABLE IF NOT EXISTS undo_commits (
   created TEXT NOT NULL,
   reverted INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_datasets_workspace ON datasets(workspace_id, id);
+CREATE INDEX IF NOT EXISTS idx_undo_commits_ds_id ON undo_commits(dataset_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_undo_commits_hash ON undo_commits(commit_hash);
 """
 
 
@@ -100,7 +128,7 @@ def get_db():
     if "db" not in g:
         g.db = sqlite3.connect(app.config["DB_PATH"], timeout=30)
         g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
+        configure_sqlite_wal(g.db)
     return g.db
 
 
@@ -113,7 +141,8 @@ def close_db(_e=None):
 
 def init_db():
     with app.app_context():
-        db = sqlite3.connect(app.config["DB_PATH"])
+        db = sqlite3.connect(app.config["DB_PATH"], timeout=30)
+        configure_sqlite_wal(db)
         db.executescript(SCHEMA)
         db.commit()
         db.close()
@@ -654,16 +683,17 @@ def index():
         tier_info = FREEMIUM_TIERS.get(w["tier"], FREEMIUM_TIERS["free"])
         datasets = q("SELECT * FROM datasets WHERE workspace_id=? ORDER BY id", (w["id"],))
         ds_links = "".join(
-            f"<li><a href='/ds/{d['id']}'><strong>{d['name']}</strong></a> (HEAD <code>{d['head_commit_hash'][:7]}</code>)</li>"
+            f"<li><a href='/ds/{int(d['id'])}'><strong>{_esc(d['name'])}</strong></a> (HEAD <code>{_esc(d['head_commit_hash'][:7])}</code>)</li>"
             for d in datasets
         )
+        tier_cls = _esc(w["tier"]) if w["tier"] in ("free", "pro", "patron") else "free"
         ws_cards.append(
             f"<div class='card'>"
-            f"<span class='badge {w['tier']}'>{tier_info['badge']}</span>"
-            f"<h3 style='margin:.5rem 0 .2rem'>{w['name']}</h3>"
-            f"<p style='color:var(--muted);font-size:.88rem;margin:0 0 .8rem'>{w['owner_note']} · {tier_info['price_label']}</p>"
+            f"<span class='badge {tier_cls}'>{_esc(tier_info['badge'])}</span>"
+            f"<h3 style='margin:.5rem 0 .2rem'>{_esc(w['name'])}</h3>"
+            f"<p style='color:var(--muted);font-size:.88rem;margin:0 0 .8rem'>{_esc(w['owner_note'])} · {_esc(tier_info['price_label'])}</p>"
             f"<ul style='padding-left:1.2rem'>{ds_links}</ul>"
-            f"<p style='font-size:.85rem;margin-top:.8rem'>🛡️ <strong>{w['formulas_saved']}</strong> formulas guarded · ↶ <strong>{w['undos_performed']}</strong> undos performed</p>"
+            f"<p style='font-size:.85rem;margin-top:.8rem'>🛡️ <strong>{int(w['formulas_saved'])}</strong> formulas guarded · ↶ <strong>{int(w['undos_performed'])}</strong> undos performed</p>"
             f"</div>"
         )
     content = f"""
@@ -732,7 +762,7 @@ def canadian_ontologies():
             bad_state = _deserialize_state(commits[0]["atoms_json"])
             clean_state = _deserialize_state(commits[1]["atoms_json"])
             stmts = KuzuCypherUndoAdapter.compile_inverse_cypher_rollback(bad_state, clean_state)
-            cypher_preview_html = "<pre style='background:#1d232a;color:#d8f3dc;padding:.9rem;border-radius:8px;overflow-x:auto;font-size:.84rem'>" + "\n".join(stmts) + "</pre>"
+            cypher_preview_html = "<pre style='background:#1d232a;color:#d8f3dc;padding:.9rem;border-radius:8px;overflow-x:auto;font-size:.84rem'>" + _esc("\n".join(stmts)) + "</pre>"
 
     # Live OBO CURIE validation preview
     ok1, msg1 = OboOwlCurieShieldAdapter.validate_curie_or_shacl("FOODON:03301704", "=SHACL_CURIE_MATCH(CURIE_Term, '^FOODON:\\d{8}$')")
@@ -742,10 +772,10 @@ def canadian_ontologies():
     for entry in CANADIAN_ONTOLOGY_DIRECTORY:
         rows_html.append(
             f"<tr>"
-            f"<td><strong>{entry['hub']}</strong></td>"
-            f"<td><strong>{entry['company']}</strong><br><small style='color:var(--muted)'>{entry['focus']}</small></td>"
-            f"<td>{entry['blind_spot']}</td>"
-            f"<td><span class='badge pro'>{entry['our_prebuilt_tool']}</span></td>"
+            f"<td><strong>{_esc(entry['hub'])}</strong></td>"
+            f"<td><strong>{_esc(entry['company'])}</strong><br><small style='color:var(--muted)'>{_esc(entry['focus'])}</small></td>"
+            f"<td>{_esc(entry['blind_spot'])}</td>"
+            f"<td><span class='badge pro'>{_esc(entry['our_prebuilt_tool'])}</span></td>"
             f"</tr>"
         )
 
@@ -777,12 +807,12 @@ def canadian_ontologies():
       <div class="card">
         <span class="badge free">PASS · VALID OBO CURIE &amp; SHACL AST</span>
         <p style="margin:.5rem 0"><code>FOODON:03301704</code> (Romaine Lettuce — Winnipeg NML IRIDA Outbreak Trace)</p>
-        <p style="font-size:.86rem;color:var(--muted)">Status: <code>{msg1}</code></p>
+        <p style="font-size:.86rem;color:var(--muted)">Status: <code>{_esc(msg1)}</code></p>
       </div>
       <div class="card">
         <span class="badge bad">INTERCEPTED · CURIE CLOBBERED BY CSV / LLM</span>
         <p style="margin:.5rem 0"><code>"bagged salad greens idk"</code> (Overwrote <code>FOODON:03301704</code>)</p>
-        <p style="font-size:.86rem;color:#842029">Status: <code>{msg2}</code></p>
+        <p style="font-size:.86rem;color:#842029">Status: <code>{_esc(msg2)}</code></p>
       </div>
     </div>
 
@@ -818,24 +848,24 @@ def dataset_view(ds_id):
         cols.add(atom.col_key)
     sorted_cols = sorted(cols)
 
-    header_cells = f"<th>{ds['primary_key_col']}</th>" + "".join(f"<th>{c}</th>" for c in sorted_cols)
+    header_cells = f"<th>{_esc(ds['primary_key_col'])}</th>" + "".join(f"<th>{_esc(c)}</th>" for c in sorted_cols)
     body_rows = []
     for rk, col_map in sorted(rows_by_pk.items()):
-        cells = [f"<td><strong>{rk}</strong></td>"]
+        cells = [f"<td><strong>{_esc(rk)}</strong></td>"]
         for c in sorted_cols:
             a = col_map.get(c)
             if not a:
                 cells.append("<td>—</td>")
             elif a.formula_ast:
-                cells.append(f"<td>{a.raw_value} <span class='badge free' title='Formula intact'>{a.formula_ast}</span></td>")
+                cells.append(f"<td>{_esc(a.raw_value)} <span class='badge free' title='Formula intact'>{_esc(a.formula_ast)}</span></td>")
             else:
-                cells.append(f"<td>{a.raw_value}</td>")
+                cells.append(f"<td>{_esc(a.raw_value)}</td>")
         body_rows.append("<tr>" + "".join(cells) + "</tr>")
 
     commit_rows = []
     for idx, c in enumerate(commits):
         clobber_tag = (
-            f" <span class='badge bad'>⚠ {c['formulas_clobbered']} FORMULA CLOBBERED</span>"
+            f" <span class='badge bad'>⚠ {int(c['formulas_clobbered'])} FORMULA CLOBBERED</span>"
             if c["formulas_clobbered"] > 0
             else ""
         )
@@ -844,33 +874,34 @@ def dataset_view(ds_id):
         elif idx == 0 and len(commits) > 1:
             action_html = (
                 f"<form method='post' action='/ds/{ds_id}/undo' style='display:inline'>"
-                f"<input type='hidden' name='target_commit_id' value='{commits[1]['id']}'>"
-                f"<input type='hidden' name='bad_commit_id' value='{c['id']}'>"
-                f"<button class='btn warn' type='submit'>↶ Undo this commit (Restore {commits[1]['commit_hash'][:7]})</button>"
+                f"<input type='hidden' name='target_commit_id' value='{int(commits[1]['id'])}'>"
+                f"<input type='hidden' name='bad_commit_id' value='{int(c['id'])}'>"
+                f"<button class='btn warn' type='submit'>↶ Undo this commit (Restore {_esc(commits[1]['commit_hash'][:7])})</button>"
                 f"</form>"
             )
         else:
             action_html = (
-                f"<form method='post' action='/ds/{ds_id}/checkout/{c['id']}' style='display:inline'>"
+                f"<form method='post' action='/ds/{ds_id}/checkout/{int(c['id'])}' style='display:inline'>"
                 f"<button class='btn' style='padding:.3rem .65rem;font-size:.8rem' type='submit'>Restore to here</button>"
                 f"</form>"
             )
         commit_rows.append(
             f"<tr>"
-            f"<td><code>{c['commit_hash'][:7]}</code></td>"
-            f"<td>{c['created']}</td>"
-            f"<td><strong>{c['author']}</strong></td>"
-            f"<td>{c['message']}{clobber_tag}</td>"
+            f"<td><code>{_esc(c['commit_hash'][:7])}</code></td>"
+            f"<td>{_esc(c['created'])}</td>"
+            f"<td><strong>{_esc(c['author'])}</strong></td>"
+            f"<td>{_esc(c['message'])}{clobber_tag}</td>"
             f"<td>{action_html}</td>"
             f"</tr>"
         )
 
+    ws_tier_cls = _esc(ws["tier"]) if ws["tier"] in ("free", "pro", "patron") else "free"
     content = f"""
-    <p><a href="/">← All Workspaces</a> · Workspace: <strong>{ws['name']}</strong> (<span class="badge {ws['tier']}">{ws['tier'].upper()}</span>)</p>
+    <p><a href="/">← All Workspaces</a> · Workspace: <strong>{_esc(ws['name'])}</strong> (<span class="badge {ws_tier_cls}">{_esc(ws['tier'].upper())}</span>)</p>
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.8rem">
       <div>
-        <h1 style="margin:0">{ds['name']}</h1>
-        <p style="color:var(--muted);margin:.3rem 0 0">HEAD Commit: <code>{head_commit['commit_hash'] if head_commit else 'none'}</code> · Merkle Root: <code>{head_commit['merkle_root'][:16] if head_commit else ''}...</code></p>
+        <h1 style="margin:0">{_esc(ds['name'])}</h1>
+        <p style="color:var(--muted);margin:.3rem 0 0">HEAD Commit: <code>{_esc(head_commit['commit_hash']) if head_commit else 'none'}</code> · Merkle Root: <code>{_esc(head_commit['merkle_root'][:16]) if head_commit else ''}...</code></p>
       </div>
       <form method="post" action="/ds/{ds_id}/simulate_clobber" style="margin:0">
         <button class="btn danger" type="submit">💥 Simulate AI / Late-Night Ontology Clobber</button>
@@ -989,3 +1020,30 @@ def checkout_commit(ds_id, commit_id):
     run("UPDATE workspaces SET undos_performed = undos_performed + 1 WHERE id=?", (ds["workspace_id"],))
     flash(f"Restored sheet to commit {target_c['commit_hash'][:7]} (New HEAD: {new_hash[:7]}).")
     return redirect(url_for("dataset_view", ds_id=ds_id))
+
+
+# ---------- Bridge 2: JSON /api/v1 blueprint ----------
+def _undo_health_probe():
+    mode = q1("PRAGMA journal_mode")[0]
+    n_ds = q1("SELECT COUNT(*) AS c FROM datasets")["c"]
+    return {"sqlite_journal_mode": str(mode).lower(), "datasets_count": n_ds}
+
+
+api_v1_bp = create_api_v1_blueprint(
+    "obb-undo",
+    version="3.1.0",
+    health_probe=_undo_health_probe,
+    extra_info={"endpoints": ["/api/v1/health", "/api/v1/info", "/api/v1/datasets"]},
+)
+
+
+@api_v1_bp.route("/datasets", methods=["GET"])
+def api_v1_datasets():
+    rows = q(
+        """SELECT d.id, d.name, d.format_kind, d.head_commit_hash, w.name AS workspace_name, w.tier
+           FROM datasets d JOIN workspaces w ON w.id = d.workspace_id ORDER BY d.id"""
+    )
+    return jsonify({"service": "obb-undo", "datasets": [dict(r) for r in rows]}), 200
+
+
+app.register_blueprint(api_v1_bp)

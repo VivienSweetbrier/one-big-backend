@@ -5,17 +5,48 @@ CSV catalog import, and Git-backed 1-click Undo / audit history.
 Built in the exact Flask + SQLite idiom of Module 1 (obb-scheduling) and Module 2 (obb-grants).
 """
 import hashlib
+import html as _html
 import json
 import os
 import sqlite3
+import sys as _sys
 from datetime import date, datetime, timedelta
-from flask import Flask, g, render_template_string, request, redirect, url_for, flash
+from flask import Flask, g, jsonify, render_template_string, request, redirect, url_for, flash
+
+_ROOT_OBB = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if _ROOT_OBB not in _sys.path:
+    _sys.path.insert(0, _ROOT_OBB)
+
+from obb_security import (
+    resolve_secret_key,
+    configure_session_cookies,
+    configure_sqlite_wal,
+    install_csrf_protection,
+)
+from obb_api import create_api_v1_blueprint
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("OBB_SECRET", "obb-prototype-dev-key")
+app.secret_key = resolve_secret_key("obb-library")
 app.config["DB_PATH"] = os.environ.get(
     "OBB_LIBRARY_DB", os.path.join(os.path.dirname(__file__), "obb_library.db")
 )
+configure_session_cookies(app)
+install_csrf_protection(app)
+
+
+@app.after_request
+def _apply_library_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'none'; frame-ancestors 'self'",
+    )
+    return response
+
+
+def _esc(val) -> str:
+    return _html.escape("" if val is None else str(val), quote=True)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS libraries (
@@ -58,6 +89,11 @@ CREATE TABLE IF NOT EXISTS library_commits (
   created TEXT NOT NULL,
   reverted INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_books_lib_call ON books(library_id, call_number, title);
+CREATE INDEX IF NOT EXISTS idx_loans_lib_open ON loans(library_id, returned_at, due_date);
+CREATE INDEX IF NOT EXISTS idx_loans_book ON loans(book_id);
+CREATE INDEX IF NOT EXISTS idx_lib_commits_lib_rev ON library_commits(library_id, reverted, id DESC);
+CREATE INDEX IF NOT EXISTS idx_lib_commits_hash ON library_commits(commit_hash);
 """
 
 
@@ -65,7 +101,7 @@ def get_db():
     if "db" not in g:
         g.db = sqlite3.connect(app.config["DB_PATH"], timeout=30)
         g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
+        configure_sqlite_wal(g.db)
     return g.db
 
 
@@ -78,7 +114,8 @@ def close_db(_e=None):
 
 def init_db():
     with app.app_context():
-        db = sqlite3.connect(app.config["DB_PATH"])
+        db = sqlite3.connect(app.config["DB_PATH"], timeout=30)
+        configure_sqlite_wal(db)
         db.executescript(SCHEMA)
         db.commit()
         db.close()
@@ -109,20 +146,32 @@ def _snapshot_library(lib_id):
 
 
 def _restore_library(lib_id, snap):
-    run("DELETE FROM loans WHERE library_id=?", (lib_id,))
-    run("DELETE FROM books WHERE library_id=?", (lib_id,))
-    for b in snap["books"]:
-        run(
-            "INSERT INTO books (id, library_id, call_number, title, author, category, copies_total, copies_available, notes)"
-            " VALUES (?,?,?,?,?,?,?,?,?)",
-            (b["id"], lib_id, b["call_number"], b["title"], b["author"], b["category"], b["copies_total"], b["copies_available"], b["notes"]),
-        )
-    for l in snap["loans"]:
-        run(
-            "INSERT INTO loans (id, library_id, book_id, borrower_name, borrower_contact, checked_out_at, due_date, returned_at)"
-            " VALUES (?,?,?,?,?,?,?,?)",
-            (l["id"], lib_id, l["book_id"], l["borrower_name"], l["borrower_contact"], l["checked_out_at"], l["due_date"], l["returned_at"]),
-        )
+    """Atomically restore all books and loans for `lib_id` inside one single transaction."""
+    db = get_db()
+    if db.in_transaction:
+        db.commit()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.execute("DELETE FROM loans WHERE library_id=?", (lib_id,))
+        db.execute("DELETE FROM books WHERE library_id=?", (lib_id,))
+        for b in snap["books"]:
+            db.execute(
+                "INSERT INTO books (id, library_id, call_number, title, author, category, copies_total, copies_available, notes)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (b["id"], lib_id, b["call_number"], b["title"], b["author"], b["category"],
+                 b["copies_total"], b["copies_available"], b["notes"]),
+            )
+        for l in snap["loans"]:
+            db.execute(
+                "INSERT INTO loans (id, library_id, book_id, borrower_name, borrower_contact, checked_out_at, due_date, returned_at)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (l["id"], lib_id, l["book_id"], l["borrower_name"], l["borrower_contact"],
+                 l["checked_out_at"], l["due_date"], l["returned_at"]),
+            )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
 
 def _record_commit(lib_id, author, action_kind, summary, before_snap, after_snap):
@@ -244,7 +293,7 @@ TEMPLATE = """
 def index():
     libs = q("SELECT * FROM libraries ORDER BY id")
     rows_html = "".join(
-        f"<li><a href='/lib/{l['id']}'><strong>{l['parish_or_org']}</strong> — {l['name']}</a> ({l['address_note']})</li>"
+        f"<li><a href='/lib/{int(l['id'])}'><strong>{_esc(l['parish_or_org'])}</strong> — {_esc(l['name'])}</a> ({_esc(l['address_note'])})</li>"
         for l in libs
     )
     body = f"<h1>Member Libraries</h1><p>Shared, parish-owned lending catalog &amp; checkout tracker.</p><ul>{rows_html}</ul>"
@@ -293,8 +342,8 @@ def library_home(lib_id):
                 f"<button class='mini' type='submit'>Check out</button></form>"
             )
         book_rows.append(
-            f"<tr><td><code>{b['call_number']}</code></td><td><strong>{b['title']}</strong><br><small>{b['author']}</small></td>"
-            f"<td>{b['category']}</td><td>{avail_tag}</td><td>{checkout_form}</td></tr>"
+            f"<tr><td><code>{_esc(b['call_number'])}</code></td><td><strong>{_esc(b['title'])}</strong><br><small>{_esc(b['author'])}</small></td>"
+            f"<td>{_esc(b['category'])}</td><td>{avail_tag}</td><td>{checkout_form}</td></tr>"
         )
 
     loan_rows = []
@@ -302,9 +351,9 @@ def library_home(lib_id):
         overdue = l["due_date"] < today_iso
         status_badge = "<span class='tag bad'>OVERDUE</span>" if overdue else "<span class='tag ok'>On loan</span>"
         loan_rows.append(
-            f"<tr><td><code>{l['call_number']}</code> {l['title']}</td><td>{l['borrower_name']} ({l['borrower_contact']})</td>"
-            f"<td>{l['due_date']} {status_badge}</td>"
-            f"<td><form method='post' action='/lib/{lib_id}/return/{l['id']}'><button class='mini' type='submit'>Mark returned</button></form></td></tr>"
+            f"<tr><td><code>{_esc(l['call_number'])}</code> {_esc(l['title'])}</td><td>{_esc(l['borrower_name'])} ({_esc(l['borrower_contact'])})</td>"
+            f"<td>{_esc(l['due_date'])} {status_badge}</td>"
+            f"<td><form method='post' action='/lib/{lib_id}/return/{int(l['id'])}'><button class='mini' type='submit'>Mark returned</button></form></td></tr>"
         )
 
     commit_rows = []
@@ -312,17 +361,17 @@ def library_home(lib_id):
         undo_btn = (
             "<span class='tag'>Undone</span>"
             if c["reverted"] or c["action_kind"] == "revert"
-            else f"<form method='post' action='/lib/{lib_id}/undo' style='display:inline'><input type='hidden' name='commit_id' value='{c['id']}'><button class='mini' type='submit'>↶ Undo</button></form>"
+            else f"<form method='post' action='/lib/{lib_id}/undo' style='display:inline'><input type='hidden' name='commit_id' value='{int(c['id'])}'><button class='mini' type='submit'>↶ Undo</button></form>"
         )
         commit_rows.append(
-            f"<tr><td><code>{c['commit_hash'][:7]}</code></td><td>{c['created']}</td><td>{c['summary']}</td><td>{undo_btn}</td></tr>"
+            f"<tr><td><code>{_esc(c['commit_hash'][:7])}</code></td><td>{_esc(c['created'])}</td><td>{_esc(c['summary'])}</td><td>{undo_btn}</td></tr>"
         )
 
     body = f"""
-    <h1>{lib['name']}</h1>
-    <p>{lib['parish_or_org']} · {lib['address_note']} · Standard loan: {lib['loan_days']} days</p>
+    <h1>{_esc(lib['name'])}</h1>
+    <p>{_esc(lib['parish_or_org'])} · {_esc(lib['address_note'])} · Standard loan: {int(lib['loan_days'])} days</p>
     <form method="get" style="margin-bottom:1rem">
-      <input name="q" value="{search_q}" placeholder="Search title, author, topic, call #..." style="padding:.45rem;width:280px">
+      <input name="q" value="{_esc(search_q)}" placeholder="Search title, author, topic, call #..." style="padding:.45rem;width:280px">
       <button class="btn" type="submit">Search catalog</button>
       <a href="/lib/{lib_id}" style="margin-left:.5rem">Clear</a>
     </form>
@@ -442,18 +491,48 @@ def embed_catalog_widget(lib_id):
         return "Library not found", 404
     books = q("SELECT * FROM books WHERE library_id=? ORDER BY call_number, title", (lib_id,))
     rows = "".join(
-        f"<tr><td><code>{b['call_number']}</code></td><td><strong>{b['title']}</strong> — {b['author']}</td>"
-        f"<td>{b['category']}</td><td>{b['copies_available']}/{b['copies_total']} available</td></tr>"
+        f"<tr><td><code>{_esc(b['call_number'])}</code></td><td><strong>{_esc(b['title'])}</strong> — {_esc(b['author'])}</td>"
+        f"<td>{_esc(b['category'])}</td><td>{int(b['copies_available'])}/{int(b['copies_total'])} available</td></tr>"
         for b in books
     )
     html = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-    <title>{lib['name']} · Bit-Rot-Proof Catalog</title>
+    <title>{_esc(lib['name'])} · Bit-Rot-Proof Catalog</title>
     <style>body{{font-family:system-ui,sans-serif;margin:1rem;background:#faf8f5;color:#1f2421}}
     table{{width:100%;border-collapse:collapse;background:#fff}}th,td{{border:1px solid #d8d4cc;padding:.5rem;text-align:left;font-size:.9rem}}th{{background:#f0ede6}}</style>
     </head><body>
-    <h2 style="margin:0 0 .25rem">{lib['parish_or_org']} — {lib['name']}</h2>
-    <p style="margin:0 0 .8rem;color:#5c6460;font-size:.88rem">{lib['address_note']} · Powered by One Big Backend (Zero-Bit-Rot SQLite + Git Undo)</p>
+    <h2 style="margin:0 0 .25rem">{_esc(lib['parish_or_org'])} — {_esc(lib['name'])}</h2>
+    <p style="margin:0 0 .8rem;color:#5c6460;font-size:.88rem">{_esc(lib['address_note'])} · Powered by One Big Backend (Zero-Bit-Rot SQLite + Git Undo)</p>
     <table><tr><th>Call #</th><th>Title &amp; Author</th><th>Category</th><th>Availability</th></tr>{rows}</table>
     </body></html>"""
     return html
+
+
+# ---------- Bridge 2: JSON /api/v1 blueprint ----------
+def _library_health_probe():
+    mode = q1("PRAGMA journal_mode")[0]
+    n_libs = q1("SELECT COUNT(*) AS c FROM libraries")["c"]
+    return {"sqlite_journal_mode": str(mode).lower(), "libraries_count": n_libs}
+
+
+api_v1_bp = create_api_v1_blueprint(
+    "obb-library",
+    version="3.1.0",
+    health_probe=_library_health_probe,
+    extra_info={"endpoints": ["/api/v1/health", "/api/v1/info", "/api/v1/libraries/<lib_id>/books"]},
+)
+
+
+@api_v1_bp.route("/libraries/<int:lib_id>/books", methods=["GET"])
+def api_v1_library_books(lib_id):
+    lib = q1("SELECT * FROM libraries WHERE id=?", (lib_id,))
+    if not lib:
+        return jsonify({"error": "library_not_found"}), 404
+    books = q("SELECT * FROM books WHERE library_id=? ORDER BY call_number, title", (lib_id,))
+    return jsonify({
+        "library": dict(lib),
+        "books": [dict(b) for b in books],
+    }), 200
+
+
+app.register_blueprint(api_v1_bp)
 

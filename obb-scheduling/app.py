@@ -10,36 +10,40 @@ tenant scoping with hard 403s, multi-week schedules, availability and
 time-off requests, one-click copy-week, notifications stub.
 """
 import os
+import sys as _sys
+from dataclasses import asdict
 from datetime import datetime
 from functools import wraps
 
 from flask import (
-    Flask, g, render_template, request, redirect, url_for,
+    Flask, g, jsonify, render_template, request, redirect, url_for,
     session, flash, abort,
 )
 from werkzeug.security import generate_password_hash, check_password_hash
 
+_ROOT_OBB = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if _ROOT_OBB not in _sys.path:
+    _sys.path.insert(0, _ROOT_OBB)
+
 import db as d
+from bayesian_queue import evaluate_window_mgc
+from obb_security import (
+    resolve_secret_key,
+    configure_session_cookies,
+    install_csrf_protection,
+)
+from obb_api import create_api_v1_blueprint, fortchuck_project_linear_box
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("OBB_SECRET", "obb-prototype-dev-key")
-if "OBB_SECRET" not in os.environ:
-    # Loud on purpose: the fallback key is public (it's in the repo), so any
-    # deployment that reaches real users without OBB_SECRET is forgeable.
-    import sys
-    print("WARNING: OBB_SECRET not set — using the public dev fallback key. "
-          "Never serve real users like this.", file=sys.stderr)
+app.secret_key = resolve_secret_key("obb-scheduling")
 app.config["DB_PATH"] = os.environ.get(
     "OBB_DB", os.path.join(os.path.dirname(__file__), "obb.db")
 )
 app.teardown_appcontext(d.close_db)
 
-# ---- pilot hardening: session cookie flags ----
-app.config["SESSION_COOKIE_HTTPONLY"] = True
-app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-# Serve over HTTPS in production; set OBB_COOKIE_SECURE=1 there
-# (Fly.io sets it in fly.toml). Local HTTP dev keeps it off.
-app.config["SESSION_COOKIE_SECURE"] = os.environ.get("OBB_COOKIE_SECURE", "0") == "1"
+# ---- pilot hardening: session cookie flags & CSRF protection ----
+configure_session_cookies(app)
+install_csrf_protection(app)
 
 # Schema is created at import time (idempotent) so gunicorn workers —
 # which never execute the __main__ block — always see initialized tables.
@@ -462,14 +466,32 @@ import json
 
 
 def _snapshot_week_shifts(shop_id, week):
-    """Return a deterministic JSON-serializable list of shifts for (shop_id, week)."""
+    """Return a deterministic JSON-serializable list of shifts (preserving IDs and swaps) for (shop_id, week)."""
     rows = d.q(
-        """SELECT employee_id, day, week, start_minutes, end_minutes
+        """SELECT id, employee_id, day, week, start_minutes, end_minutes
            FROM shifts WHERE shop_id=? AND week=?
-           ORDER BY day, start_minutes, employee_id""",
+           ORDER BY day, start_minutes, employee_id, id""",
         (shop_id, week),
     )
-    return [dict(r) for r in rows]
+    shift_ids = [r["id"] for r in rows]
+    swaps_by_shift = {}
+    if shift_ids:
+        placeholders = ",".join("?" * len(shift_ids))
+        for sr in d.q(
+            f"""SELECT id, shop_id, shift_id, from_employee_id, to_employee_id, note, status, created
+                FROM swap_requests
+                WHERE shop_id=? AND shift_id IN ({placeholders})
+                ORDER BY id""",
+            [shop_id, *shift_ids],
+        ):
+            swaps_by_shift.setdefault(sr["shift_id"], []).append(dict(sr))
+    snap = []
+    for r in rows:
+        item = dict(r)
+        if r["id"] in swaps_by_shift:
+            item["swaps"] = swaps_by_shift[r["id"]]
+        snap.append(item)
+    return snap
 
 
 def _record_schedule_commit(shop_id, week, action_kind, summary, before_list, after_list):
@@ -490,15 +512,66 @@ def _record_schedule_commit(shop_id, week, action_kind, summary, before_list, af
 
 
 def _restore_week_from_json(shop_id, week, snapshot_json):
-    """Atomically restore all shifts in (shop_id, week) from a commit snapshot."""
+    """Atomically restore all shifts in (shop_id, week) in a single transaction,
+    preserving shift IDs so `swap_requests` are never silently CASCADE-deleted."""
     items = json.loads(snapshot_json)
-    d.run("DELETE FROM shifts WHERE shop_id=? AND week=?", (shop_id, week))
-    for it in items:
-        d.run(
-            "INSERT INTO shifts (shop_id, employee_id, day, week, start_minutes, end_minutes)"
-            " VALUES (?,?,?,?,?,?)",
-            (shop_id, it["employee_id"], it["day"], week, it["start_minutes"], it["end_minutes"]),
-        )
+    with d.transaction() as db:
+        has_ids = all("id" in it and it["id"] is not None for it in items) if items else True
+        if has_ids:
+            keep_ids = [int(it["id"]) for it in items]
+            if keep_ids:
+                placeholders = ",".join("?" * len(keep_ids))
+                db.execute(
+                    f"DELETE FROM shifts WHERE shop_id=? AND week=? AND id NOT IN ({placeholders})",
+                    [shop_id, week, *keep_ids],
+                )
+            else:
+                db.execute("DELETE FROM shifts WHERE shop_id=? AND week=?", (shop_id, week))
+            for it in items:
+                db.execute(
+                    """INSERT INTO shifts (id, shop_id, employee_id, day, week, start_minutes, end_minutes)
+                       VALUES (?,?,?,?,?,?,?)
+                       ON CONFLICT(id) DO UPDATE SET
+                           shop_id=excluded.shop_id,
+                           employee_id=excluded.employee_id,
+                           day=excluded.day,
+                           week=excluded.week,
+                           start_minutes=excluded.start_minutes,
+                           end_minutes=excluded.end_minutes""",
+                    (int(it["id"]), shop_id, it["employee_id"], it["day"], week,
+                     it["start_minutes"], it["end_minutes"]),
+                )
+            # Restore any swap requests that belonged to cleared/reverted shifts
+            for it in items:
+                for sr in it.get("swaps", []):
+                    db.execute(
+                        """INSERT INTO swap_requests
+                           (id, shop_id, shift_id, from_employee_id, to_employee_id, note, status, created)
+                           VALUES (?,?,?,?,?,?,?,?)
+                           ON CONFLICT(id) DO UPDATE SET
+                               status=excluded.status,
+                               to_employee_id=excluded.to_employee_id,
+                               note=excluded.note""",
+                        (
+                            int(sr["id"]),
+                            shop_id,
+                            int(it["id"]),
+                            sr["from_employee_id"],
+                            sr["to_employee_id"],
+                            sr.get("note", ""),
+                            sr.get("status", "pending"),
+                            sr.get("created", ""),
+                        ),
+                    )
+        else:
+            db.execute("DELETE FROM shifts WHERE shop_id=? AND week=?", (shop_id, week))
+            for it in items:
+                db.execute(
+                    "INSERT INTO shifts (shop_id, employee_id, day, week, start_minutes, end_minutes)"
+                    " VALUES (?,?,?,?,?,?)",
+                    (shop_id, it["employee_id"], it["day"], week,
+                     it["start_minutes"], it["end_minutes"]),
+                )
 
 
 @app.route("/shop/<int:shop_id>/schedule")
@@ -806,7 +879,7 @@ def delete_employee(shop_id, eid):
         return r
     manager_only()
     n = d.q1(
-        "SELECT COUNT(*) AS n FROM shifts WHERE employee_id=?", (eid,)
+        "SELECT COUNT(*) AS n FROM shifts WHERE employee_id=? AND shop_id=?", (eid, shop_id)
     )["n"]
     if n:
         flash("Remove that employee's shifts first.")
@@ -895,6 +968,13 @@ def swaps(shop_id):
         if not sh:
             flash("Shift not found.")
             return redirect(url_for("swaps", shop_id=shop_id))
+        # Enforce tenant isolation on target coworker (blocks cross-shop IDOR)
+        to_emp = d.q1("SELECT id, shop_id FROM employees WHERE id=?", (to_id,))
+        if to_emp and to_emp["shop_id"] != shop_id:
+            abort(403)
+        if not to_emp:
+            flash("Coworker not found in this shop.")
+            return redirect(url_for("swaps", shop_id=shop_id))
         # staff may only offer their own shifts
         if g.user["role"] != "manager":
             me = own_employee()
@@ -973,7 +1053,10 @@ def approve_swap(shop_id, rid):
     if not req:
         flash("Request not found.")
         return redirect(url_for("swaps", shop_id=shop_id))
-    sh = d.q1("SELECT * FROM shifts WHERE id=?", (req["shift_id"],))
+    sh = d.q1("SELECT * FROM shifts WHERE id=? AND shop_id=?", (req["shift_id"], shop_id))
+    to_emp = d.q1("SELECT id, name FROM employees WHERE id=? AND shop_id=?", (req["to_employee_id"], shop_id))
+    if not sh or not to_emp:
+        abort(403)
     clash = d.q1(
         """SELECT id FROM shifts WHERE employee_id=? AND day=? AND week=? AND id != ?
            AND start_minutes < ? AND end_minutes > ?""",
@@ -987,18 +1070,35 @@ def approve_swap(shop_id, rid):
         if sh["start_minutes"] < t["end_minutes"] and sh["end_minutes"] > t["start_minutes"]:
             flash("Can't approve — that coworker has approved time-off then.")
             return redirect(url_for("swaps", shop_id=shop_id))
-    d.run("UPDATE shifts SET employee_id=? WHERE id=?",
-          (req["to_employee_id"], req["shift_id"]))
-    d.run("UPDATE swap_requests SET status='approved' WHERE id=?", (rid,))
+    from_emp = d.q1("SELECT name FROM employees WHERE id=?", (req["from_employee_id"],))
+    before_snap = _snapshot_week_shifts(shop_id, sh["week"])
+    with d.transaction() as db:
+        db.execute(
+            "UPDATE shifts SET employee_id=? WHERE id=? AND shop_id=?",
+            (req["to_employee_id"], req["shift_id"], shop_id),
+        )
+        db.execute(
+            "UPDATE swap_requests SET status='approved' WHERE id=? AND shop_id=?",
+            (rid, shop_id),
+        )
+    after_snap = _snapshot_week_shifts(shop_id, sh["week"])
     label = (f"{DAYS[sh['day']]} {mins_to_str(sh['start_minutes'])}–"
              f"{mins_to_str(sh['end_minutes'])}")
+    chash = _record_schedule_commit(
+        shop_id,
+        sh["week"],
+        "swap_approve",
+        f"Approved swap of {label} ({from_emp['name'] if from_emp else 'Staff'} → {to_emp['name']})",
+        before_snap,
+        after_snap,
+    )
     notify_employee_user(
         shop_id, req["from_employee_id"], "swap_approved",
         f"Your swap request for {label} was approved.", f"/shop/{shop_id}/swaps")
     notify_employee_user(
         shop_id, req["to_employee_id"], "swap_approved",
         f"You were given the {label} shift by swap.", f"/shop/{shop_id}/schedule")
-    flash("Swap approved.")
+    flash(f"Swap approved (commit {chash[:7]}).")
     return redirect(url_for("swaps", shop_id=shop_id))
 
 
@@ -1043,6 +1143,13 @@ def availability(shop_id):
             me = own_employee()
             if not me or me["id"] != emp_id:
                 flash("You can only set your own availability.")
+                return redirect(url_for("availability", shop_id=shop_id))
+        else:
+            target_emp = d.q1("SELECT id, shop_id FROM employees WHERE id=?", (emp_id,))
+            if target_emp and target_emp["shop_id"] != shop_id:
+                abort(403)
+            if not target_emp:
+                flash("Employee not found.")
                 return redirect(url_for("availability", shop_id=shop_id))
         if not (0 <= day <= 6) or end <= start:
             flash("Pick a valid day and a window where end is after start.")
@@ -1115,6 +1222,12 @@ def timeoff(shop_id):
             return redirect(url_for("timeoff", shop_id=shop_id))
         if not (0 <= day <= 6) or end <= start:
             flash("Pick a valid day and a window where end is after start.")
+            return redirect(url_for("timeoff", shop_id=shop_id))
+        target_emp = d.q1("SELECT id, shop_id FROM employees WHERE id=?", (emp_id,))
+        if target_emp and target_emp["shop_id"] != shop_id:
+            abort(403)
+        if not target_emp:
+            flash("Employee not found.")
             return redirect(url_for("timeoff", shop_id=shop_id))
         rid = d.run(
             """INSERT INTO time_off
@@ -1270,12 +1383,70 @@ def settings(shop_id):
     return render_template("settings.html", shop=shop)
 
 
-# ---------- v3: Bayesian M/G/c Demand Forecasting (VivienSweetbrier/bayesian-queue) ----------
-import sys as _sys
-_ROOT_OBB = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if _ROOT_OBB not in _sys.path:
-    _sys.path.insert(0, _ROOT_OBB)
-from bayesian_queue import evaluate_window_mgc
+# ---------- v3: Bayesian M/G/c Demand Forecasting & DarkSnail Bridge 2 Scaffolds ----------
+def _compute_budget_hours_targets(shop, shop_id, week, shift_hours, candidates):
+    """Bridge 2: Continuous budget & max-hours weekly allocation via `fortchuck_project_linear_box`.
+
+    Projects desired weekly employee hours onto `{lower <= w <= upper : wage^T w = budget_target}`
+    using native `fortchuck` when available (or exact pure-Python KKT fallback), returning
+    `(projected_headroom_by_emp_id, backend_name)`.
+    """
+    if not candidates:
+        return {}, "none"
+    per_emp, _, total_cost = labor_summary(shop_id, week)
+    stats_by_id = {e["id"]: e for e in per_emp}
+
+    z_vec, lower_vec, upper_vec, wage_vec = [], [], [], []
+    for emp in candidates:
+        st = stats_by_id.get(emp["id"], {})
+        cur_h = float(st.get("hours", 0.0))
+        max_h = max(cur_h, float(emp["max_hours_week"]))
+        wage = max(0.01, float(emp["hourly_wage"]))
+        lower_vec.append(cur_h)
+        upper_vec.append(max_h)
+        z_vec.append(min(max_h, cur_h + shift_hours))
+        wage_vec.append(wage)
+
+    b_min = sum(w * lo for w, lo in zip(wage_vec, lower_vec))
+    b_max = sum(w * hi for w, hi in zip(wage_vec, upper_vec))
+    cap = float(shop["weekly_budget"] or 0.0)
+    # Remaining budget available for these candidate employees
+    non_cand_cost = max(0.0, total_cost - b_min)
+    if cap > 0.0:
+        avail_for_cands = max(b_min, cap - non_cand_cost)
+        b_target = min(b_max, avail_for_cands)
+    else:
+        b_target = min(b_max, sum(w * zi for w, zi in zip(wage_vec, z_vec)))
+
+    if b_max <= b_min + 1e-9:
+        return {emp["id"]: 0.0 for emp in candidates}, "saturated_max_hours"
+
+    proj_hours, _nu, backend = fortchuck_project_linear_box(
+        z_vec, lower_vec, upper_vec, wage_vec, b_target
+    )
+    headroom = {
+        emp["id"]: max(0.0, proj_hours[idx] - lower_vec[idx])
+        for idx, emp in enumerate(candidates)
+    }
+    return headroom, backend
+
+
+def _employee_matches_availability(shop_id, emp_id, day, start_m, end_m):
+    """Return 1 if employee has declared availability covering [start_m, end_m] (or has no rows), else 0."""
+    rows = d.q(
+        "SELECT start_minutes, end_minutes FROM availability WHERE shop_id=? AND employee_id=?",
+        (shop_id, emp_id),
+    )
+    if not rows:
+        return 1
+    day_rows = d.q(
+        "SELECT start_minutes, end_minutes FROM availability WHERE shop_id=? AND employee_id=? AND day=?",
+        (shop_id, emp_id, day),
+    )
+    for r in day_rows:
+        if r["start_minutes"] <= start_m and r["end_minutes"] >= end_m:
+            return 1
+    return 0
 
 
 def _shop_forecast_windows(shop, week=0):
@@ -1363,8 +1534,25 @@ def bayesian_autofix(shop_id):
         return redirect(url_for("bayesian_forecast", shop_id=shop_id, week=week))
 
     before_snap = _snapshot_week_shifts(shop_id, week)
+    shift_hours = max(0.0, (end_m - start_m) / 60.0)
+    conflict_free = [
+        emp for emp in employees(shop_id)
+        if _validate_shift(shop, emp["id"], day, start_m, end_m, week) is None
+    ]
+    headroom_by_id, proj_backend = _compute_budget_hours_targets(
+        shop, shop_id, week, shift_hours, conflict_free
+    )
+    ranked_candidates = sorted(
+        conflict_free,
+        key=lambda emp: (
+            -_employee_matches_availability(shop_id, emp["id"], day, start_m, end_m),
+            -round(headroom_by_id.get(emp["id"], 0.0), 6),
+            float(emp["hourly_wage"]),
+            emp["name"],
+        ),
+    )
     added_names = []
-    for emp in employees(shop_id):
+    for emp in ranked_candidates:
         if len(added_names) >= needed:
             break
         err = _validate_shift(shop, emp["id"], day, start_m, end_m, week)
@@ -1382,7 +1570,7 @@ def bayesian_autofix(shop_id):
             shop_id,
             week,
             "bayesian_autofix",
-            f"Bayesian M/G/c Auto-Staff: Added {', '.join(added_names)} on {DAYS[day]} {mins_to_str(start_m)}–{mins_to_str(end_m)}",
+            f"Bayesian M/G/c Auto-Staff ({proj_backend}): Added {', '.join(added_names)} on {DAYS[day]} {mins_to_str(start_m)}–{mins_to_str(end_m)}",
             before_snap,
             after_snap,
         )
@@ -1393,6 +1581,58 @@ def bayesian_autofix(shop_id):
     else:
         flash("No conflict-free employee available for that exact window; adjust existing shift end-times on the Schedule tab.")
     return redirect(url_for("bayesian_forecast", shop_id=shop_id, week=week))
+
+
+# ---------- Bridge 2: JSON /api/v1 blueprint ----------
+def _scheduling_health_probe():
+    mode = d.q1("PRAGMA journal_mode")[0]
+    n_shops = d.q1("SELECT COUNT(*) AS n FROM shops")["n"]
+    return {"sqlite_journal_mode": str(mode).lower(), "shops_count": n_shops}
+
+
+api_v1_bp = create_api_v1_blueprint(
+    "obb-scheduling",
+    version="3.1.0",
+    health_probe=_scheduling_health_probe,
+    extra_info={"endpoints": ["/api/v1/health", "/api/v1/info", "/api/v1/coop/summary", "/api/v1/shop/<shop_id>/forecast"]},
+)
+
+
+@api_v1_bp.route("/coop/summary", methods=["GET"])
+def api_v1_coop_summary():
+    shops = d.q("SELECT * FROM shops ORDER BY name")
+    out = []
+    for s in shops:
+        _, th, tc = labor_summary(s["id"], week=0)
+        v = check_violations(s, week=0)
+        nemp = d.q1("SELECT COUNT(*) AS n FROM employees WHERE shop_id=?", (s["id"],))["n"]
+        out.append({
+            "shop_id": s["id"],
+            "name": s["name"],
+            "staff_count": nemp,
+            "weekly_hours": round(th, 2),
+            "weekly_cost": round(tc, 2),
+            "violation_count": len(v),
+        })
+    return jsonify({"service": "obb-scheduling", "shops": out}), 200
+
+
+@api_v1_bp.route("/shop/<int:shop_id>/forecast", methods=["GET"])
+def api_v1_shop_forecast(shop_id):
+    if not g.user:
+        return jsonify({"error": "authentication_required"}), 401
+    if not g.shop or g.shop["id"] != int(shop_id):
+        return jsonify({"error": "forbidden"}), 403
+    week = current_week()
+    reports = _shop_forecast_windows(g.shop, week)
+    return jsonify({
+        "shop_id": shop_id,
+        "week": week,
+        "windows": [asdict(rep) for rep in reports],
+    }), 200
+
+
+app.register_blueprint(api_v1_bp)
 
 
 if __name__ == "__main__":

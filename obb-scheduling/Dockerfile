@@ -1,15 +1,18 @@
 # One Big Backend — Module 1 (scheduling), production image.
-# Serves with gunicorn. The Flask dev server was removed from app.py on purpose.
+# Build from the repository root so bayesian_queue.py is in context:
+#   docker build -f obb-scheduling/Dockerfile -t obb-scheduling .
 FROM python:3.12-slim
 
 WORKDIR /srv/obb
 
-COPY requirements.txt .
+COPY obb-scheduling/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py db.py ./
-COPY templates/ ./templates/
-COPY static/ ./static/
+COPY bayesian_queue.py .
+COPY obb_security.py obb_api.py ./
+COPY obb-scheduling/app.py obb-scheduling/db.py ./
+COPY obb-scheduling/templates/ ./templates/
+COPY obb-scheduling/static/ ./static/
 
 # Fly.io injects PORT; SQLite lives on the mounted /data volume.
 ENV PORT=5057 \

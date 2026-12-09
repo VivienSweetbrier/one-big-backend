@@ -144,18 +144,54 @@ class KuzuCypherUndoAdapter:
         )
 
     @staticmethod
-    def compile_inverse_cypher_rollback(
+    def _escape_cypher_string(value: object) -> str:
+        """Escape a Cypher single-quoted string literal to block quote/comment injection."""
+        s = "" if value is None else str(value)
+        s = s.replace("\x00", "")
+        s = s.replace("\\", "\\\\")
+        s = s.replace("'", "\\'")
+        s = s.replace("\r", "\\r").replace("\n", "\\n")
+        return s
+
+    @staticmethod
+    def _escape_cypher_rel_type(rel_type: object) -> str:
+        """Validate or safely backtick-escape a Cypher relationship type identifier."""
+        s = "" if rel_type is None else str(rel_type).strip()
+        if not s:
+            return "REL"
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", s):
+            return s
+        safe = s.replace("\x00", "").replace("`", "``")
+        return f"`{safe}`"
+
+    @staticmethod
+    def compile_parameterized_inverse_cypher_rollback(
         bad_state: Dict[str, SemanticCellAtom],
         target_clean_state: Dict[str, SemanticCellAtom],
-    ) -> List[str]:
-        """Generates deterministic Cypher statements to roll KùzuDB back from bad_state to target_clean_state."""
-        cypher_stmts: List[str] = []
+    ) -> List[Tuple[str, Dict[str, str]]]:
+        """Generate parameterized Cypher `(statement, params)` pairs to roll KùzuDB back
+        from `bad_state` to `target_clean_state`, including DELETE of spurious rogue edges."""
+        plan: List[Tuple[str, Dict[str, str]]] = []
 
-        # Group target state by row_key (Edge_ID)
         rows_clean: Dict[str, Dict[str, SemanticCellAtom]] = {}
         for atom in target_clean_state.values():
             rows_clean.setdefault(atom.row_key, {})[atom.col_key] = atom
 
+        rows_bad: Dict[str, Dict[str, SemanticCellAtom]] = {}
+        for atom in bad_state.values():
+            rows_bad.setdefault(atom.row_key, {})[atom.col_key] = atom
+
+        # 1. Remove rogue edges added in bad_state that do not exist in target_clean_state
+        rogue_edges = sorted(set(rows_bad.keys()) - set(rows_clean.keys()))
+        for edge_id in rogue_edges:
+            plan.append(
+                (
+                    "MATCH ()-[r {edge_id: $edge_id}]->() DELETE r;",
+                    {"edge_id": str(edge_id)},
+                )
+            )
+
+        # 2. Restore mutated or deleted edges from target_clean_state
         touched_edges = set()
         for coord, clean_atom in target_clean_state.items():
             bad_atom = bad_state.get(coord)
@@ -164,17 +200,47 @@ class KuzuCypherUndoAdapter:
 
         for edge_id in sorted(touched_edges):
             r = rows_clean.get(edge_id, {})
-            subj = r.get("Subject_Node").raw_value if "Subject_Node" in r else "n"
-            pred = r.get("Relationship").raw_value if "Relationship" in r else "REL"
-            obj = r.get("Object_Node").raw_value if "Object_Node" in r else "m"
-            val = r.get("Property_Val").raw_value if "Property_Val" in r else ""
+            subj = r["Subject_Node"].raw_value if "Subject_Node" in r else "n"
+            pred = KuzuCypherUndoAdapter._escape_cypher_rel_type(
+                r["Relationship"].raw_value if "Relationship" in r else "REL"
+            )
+            obj = r["Object_Node"].raw_value if "Object_Node" in r else "m"
+            val = r["Property_Val"].raw_value if "Property_Val" in r else ""
             inv_atom = r.get("Cypher_Invariant")
             rule_str = inv_atom.formula_ast if (inv_atom and inv_atom.formula_ast) else ""
-            cypher_stmts.append(
-                f"MERGE (a {{id: '{subj}'}})-[r:{pred} {{edge_id: '{edge_id}'}}]->(b {{id: '{obj}'}}) "
-                f"SET r.val = '{val}', r.invariant_ast = '{rule_str}';"
+            plan.append(
+                (
+                    f"MERGE (a {{id: $subj}})-[r:{pred} {{edge_id: $edge_id}}]->(b {{id: $obj}}) "
+                    "SET r.val = $val, r.invariant_ast = $invariant_ast;",
+                    {
+                        "subj": str(subj),
+                        "edge_id": str(edge_id),
+                        "obj": str(obj),
+                        "val": str(val),
+                        "invariant_ast": str(rule_str),
+                    },
+                )
             )
+        return plan
 
+    @staticmethod
+    def compile_inverse_cypher_rollback(
+        bad_state: Dict[str, SemanticCellAtom],
+        target_clean_state: Dict[str, SemanticCellAtom],
+    ) -> List[str]:
+        """Generate safely escaped deterministic Cypher statements to roll KùzuDB back
+        from `bad_state` to `target_clean_state`, including DELETE for rogue edges."""
+        esc = KuzuCypherUndoAdapter._escape_cypher_string
+        cypher_stmts: List[str] = []
+        for stmt_template, params in KuzuCypherUndoAdapter.compile_parameterized_inverse_cypher_rollback(
+            bad_state, target_clean_state
+        ):
+            rendered = re.sub(
+                r"\$([A-Za-z_][A-Za-z0-9_]*)",
+                lambda m: f"'{esc(params[m.group(1)])}'" if m.group(1) in params else m.group(0),
+                stmt_template,
+            )
+            cypher_stmts.append(rendered)
         return cypher_stmts
 
 

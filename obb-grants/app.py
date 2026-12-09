@@ -6,31 +6,34 @@ application drafter, submission log, and a co-op aggregate dashboard
 that never leaks one tenant's details to another.
 """
 import os
+import sys as _sys
 from datetime import date, datetime
 
-from flask import Flask, g, render_template, request, redirect, url_for, flash
+from flask import Flask, abort, g, jsonify, render_template, request, redirect, url_for, flash
+
+_ROOT_OBB = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if _ROOT_OBB not in _sys.path:
+    _sys.path.insert(0, _ROOT_OBB)
 
 import db as d
+from obb_security import (
+    resolve_secret_key,
+    configure_session_cookies,
+    install_csrf_protection,
+)
+from obb_api import create_api_v1_blueprint
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("OBB_SECRET", "obb-prototype-dev-key")
-if "OBB_SECRET" not in os.environ:
-    # Loud on purpose: the fallback key is public (it's in the repo), so any
-    # deployment that reaches real users without OBB_SECRET is forgeable.
-    import sys
-    print("WARNING: OBB_SECRET not set — using the public dev fallback key. "
-          "Never serve real users like this.", file=sys.stderr)
+app.secret_key = resolve_secret_key("obb-grants")
 app.config["DB_PATH"] = os.environ.get(
     "OBB_DB", os.path.join(os.path.dirname(__file__), "obb.db")
 )
+app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # 5 MB CSV upload cap
 app.teardown_appcontext(d.close_db)
 
-# ---- pilot hardening: session cookie flags ----
-app.config["SESSION_COOKIE_HTTPONLY"] = True
-app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-# Serve over HTTPS in production; set OBB_COOKIE_SECURE=1 there
-# (Fly.io sets it in fly.toml). Local HTTP dev keeps it off.
-app.config["SESSION_COOKIE_SECURE"] = os.environ.get("OBB_COOKIE_SECURE", "0") == "1"
+# ---- pilot hardening: session cookie flags & CSRF protection ----
+configure_session_cookies(app)
+install_csrf_protection(app)
 
 # Schema is created at import time (idempotent) so gunicorn workers —
 # which never execute the __main__ block — always see initialized tables.
@@ -227,16 +230,17 @@ def opp_detail(tenant_id, opp_id):
         return redirect(url_for("opp_list", tenant_id=tenant_id))
     if request.method == "POST":
         if "delete" in request.form:
-            d.run("DELETE FROM opportunities WHERE id=?", (opp_id,))
+            d.run("DELETE FROM opportunities WHERE id=? AND tenant_id=?", (opp_id, tenant_id))
             flash("Opportunity deleted.")
             return redirect(url_for("opp_list", tenant_id=tenant_id))
         d.run(
             "UPDATE opportunities SET title=?, funder=?, deadline=?, amount=?,"
-            " eligibility_notes=?, status=?, notes=? WHERE id=?",
+            " eligibility_notes=?, status=?, notes=? WHERE id=? AND tenant_id=?",
             (request.form.get("title", "").strip(), request.form.get("funder", "").strip(),
              request.form.get("deadline", "").strip(), float(request.form.get("amount") or 0),
              request.form.get("eligibility_notes", "").strip(),
-             request.form.get("status", "researching"), request.form.get("notes", "").strip(), opp_id),
+             request.form.get("status", "researching"), request.form.get("notes", "").strip(),
+             opp_id, tenant_id),
         )
         flash("Opportunity updated.")
         return redirect(url_for("opp_detail", tenant_id=tenant_id, opp_id=opp_id))
@@ -344,7 +348,7 @@ def tpl_detail(tenant_id, tpl_id):
         return redirect(url_for("tpl_list", tenant_id=tenant_id))
     if request.method == "POST":
         if "delete" in request.form:
-            d.run("DELETE FROM app_templates WHERE id=?", (tpl_id,))
+            d.run("DELETE FROM app_templates WHERE id=? AND tenant_id=?", (tpl_id, tenant_id))
             flash("Template deleted.")
             return redirect(url_for("tpl_list", tenant_id=tenant_id))
         if "add_section" in request.form:
@@ -414,6 +418,18 @@ def app_new(tenant_id):
             flash("Title is required.")
             return redirect(url_for("app_new", tenant_id=tenant_id))
         opp_id = request.form.get("opportunity_id") or None
+        if opp_id:
+            try:
+                opp_id_int = int(opp_id)
+            except ValueError:
+                abort(400)
+            opp_row = d.q1("SELECT id, tenant_id FROM opportunities WHERE id=?", (opp_id_int,))
+            if opp_row and opp_row["tenant_id"] != tenant_id:
+                abort(403)
+            if not opp_row:
+                flash("Opportunity not found.")
+                return redirect(url_for("app_new", tenant_id=tenant_id))
+            opp_id = opp_id_int
         app_id = d.run(
             "INSERT INTO applications (tenant_id, opportunity_id, title, status, created)"
             " VALUES (?,?,?,?,?)",
@@ -427,7 +443,7 @@ def app_new(tenant_id):
             seed_sections_from(app_id, TEMPLATE_SECTIONS)
             flash("Application started from template.")
         if opp_id:
-            d.run("UPDATE opportunities SET status='drafting' WHERE id=?", (opp_id,))
+            d.run("UPDATE opportunities SET status='drafting' WHERE id=? AND tenant_id=?", (opp_id, tenant_id))
         return redirect(url_for("app_detail", tenant_id=tenant_id, app_id=app_id))
     return render_template("app_new.html", opps=opps, templates=tpls)
 
@@ -463,7 +479,7 @@ def app_detail(tenant_id, app_id):
         return redirect(url_for("app_list", tenant_id=tenant_id))
     if request.method == "POST":
         if "delete" in request.form:
-            d.run("DELETE FROM applications WHERE id=?", (app_id,))
+            d.run("DELETE FROM applications WHERE id=? AND tenant_id=?", (app_id, tenant_id))
             flash("Application deleted.")
             return redirect(url_for("app_list", tenant_id=tenant_id))
         if "add_section" in request.form:
@@ -577,6 +593,13 @@ def app_undo_commit(tenant_id, app_id):
 
 @app.route("/t/<int:tenant_id>/apps/<int:app_id>/section/<int:sec_id>/delete", methods=["POST"])
 def section_delete(tenant_id, app_id, sec_id):
+    app_row = d.q1("SELECT id, tenant_id FROM applications WHERE id=?", (app_id,))
+    if app_row and app_row["tenant_id"] != tenant_id:
+        abort(403)
+    sec = get_section(tenant_id, app_id, sec_id)
+    if not sec:
+        flash("Section not found.")
+        return redirect(url_for("app_list", tenant_id=tenant_id))
     d.run("DELETE FROM app_sections WHERE id=? AND application_id=?", (sec_id, app_id))
     flash("Section deleted.")
     return redirect(url_for("app_detail", tenant_id=tenant_id, app_id=app_id))
@@ -754,16 +777,16 @@ def app_submit(tenant_id, app_id):
         return redirect(url_for("app_list", tenant_id=tenant_id))
     opp = None
     if app_row["opportunity_id"]:
-        opp = d.q1("SELECT * FROM opportunities WHERE id=?", (app_row["opportunity_id"],))
+        opp = d.q1("SELECT * FROM opportunities WHERE id=? AND tenant_id=?", (app_row["opportunity_id"], tenant_id))
     d.run(
         "INSERT INTO submissions (tenant_id, application_id, opportunity_id, title, funder,"
         " submitted_at, outcome) VALUES (?,?,?,?,?,?,?)",
         (tenant_id, app_id, app_row["opportunity_id"], app_row["title"],
          opp["funder"] if opp else "", date.today().isoformat(), "pending"),
     )
-    d.run("UPDATE applications SET status='submitted' WHERE id=?", (app_id,))
+    d.run("UPDATE applications SET status='submitted' WHERE id=? AND tenant_id=?", (app_id, tenant_id))
     if opp:
-        d.run("UPDATE opportunities SET status='submitted' WHERE id=?", (opp["id"],))
+        d.run("UPDATE opportunities SET status='submitted' WHERE id=? AND tenant_id=?", (opp["id"], tenant_id))
     flash("Submission logged. Good luck!")
     return redirect(url_for("sub_list", tenant_id=tenant_id))
 
@@ -809,6 +832,38 @@ def coop():
         " FROM submissions"
     )
     return render_template("coop.html", rows=rows, totals=totals)
+
+
+# ---------- Bridge 2: JSON /api/v1 blueprint ----------
+def _grants_health_probe():
+    mode = d.q1("PRAGMA journal_mode")[0]
+    n_tenants = d.q1("SELECT COUNT(*) AS c FROM tenants")["c"]
+    return {"sqlite_journal_mode": str(mode).lower(), "tenants_count": n_tenants}
+
+
+api_v1_bp = create_api_v1_blueprint(
+    "obb-grants",
+    version="3.1.0",
+    health_probe=_grants_health_probe,
+    extra_info={"endpoints": ["/api/v1/health", "/api/v1/info", "/api/v1/coop/summary"]},
+)
+
+
+@api_v1_bp.route("/coop/summary", methods=["GET"])
+def api_v1_coop_summary():
+    rows = d.q(
+        """SELECT t.id, t.name, t.kind,
+                  (SELECT COUNT(*) FROM opportunities o WHERE o.tenant_id=t.id
+                    AND o.status IN ('researching','drafting')) AS active_opps,
+                  (SELECT COUNT(*) FROM applications a WHERE a.tenant_id=t.id
+                    AND a.status='drafting') AS drafting,
+                  (SELECT COUNT(*) FROM submissions s WHERE s.tenant_id=t.id) AS subs
+           FROM tenants t ORDER BY t.name"""
+    )
+    return jsonify({"service": "obb-grants", "tenants": [dict(r) for r in rows]}), 200
+
+
+app.register_blueprint(api_v1_bp)
 
 
 if __name__ == "__main__":
